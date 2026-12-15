@@ -32,6 +32,12 @@
 # list are all fixtures under a mktemp dir. No live PR is read, no model runs,
 # nothing is posted anywhere real. The term is synthetic.
 set -uo pipefail
+# NOT A BILLING TEST (ASK-4311). This suite stubs `claude` on PATH and tests its
+# own subject, so its runs take the plan path: KIPI_FLEET_API_KEYS=0 makes the
+# worker, the reviewer and the dispatcher call `env -u ANTHROPIC_API_KEY claude`
+# exactly as before the fleet door. The door has its own suites
+# (test_fleet_api_credit.py, test-dispatch-api-key-gate.sh, test-worker-usage-brake.sh).
+export KIPI_FLEET_API_KEYS=0
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 SRC_DIR="$ROOT/q-system/.q-system/scripts"
@@ -57,7 +63,7 @@ mkdir -p "$WORK/skel/q-system/.q-system/scripts"
 git init -q "$WORK/skel"
 echo "code" > "$WORK/skel/FILE.txt"
 cp "$SRC_DIR/pr-review-agent.sh" "$SRC_DIR/pr-verdict-lib.sh" "$SRC_DIR/repo-slug-lib.sh" \
-   "$SRC_DIR/env-failure-lib.sh" "$SRC_DIR/reviewer-token-lib.sh" "$SRC_DIR/client-name-guard.py" \
+   "$SRC_DIR/env-failure-lib.sh" "$SRC_DIR/reviewer-token-lib.sh" "$SRC_DIR/review-lean-lib.sh" "$SRC_DIR/client-name-guard.py" \
    "$WORK/skel/q-system/.q-system/scripts/"
 G -C "$WORK/skel" add -A; G -C "$WORK/skel" commit -q -m "control code"
 git -C "$WORK/skel" branch -M main
@@ -144,10 +150,12 @@ run_post() {  # run_post <tag> <visibility> <review-file>
   local tag="$1"; echo "$2" > "$WORK/visibility"; cp "$3" "$WORK/review.txt"
   [ -d "$WORK/home-$tag" ] || mkhome "$tag"
   rm -f "$POSTED"/*.txt "$WORK/ctx-comments.txt"; : > "$GH_LOG"
+  # --full: every run here re-reviews one fixture head, which the default
+  # now answers from the record with no model call (ASK-6052).
   ( cd "$WORK/skel" \
     && HOME="$WORK/home-$tag" KIPI_STATE_DIR="$WORK/state-$tag" KIPI_NOTIFY="/usr/bin/true" \
        KIPI_REVIEW_SCRATCH_BASE="$WORK/scratch-$tag" \
-       bash "$AGENT" 1 --engine claude --post ) >"$WORK/run-$tag.out" 2>&1
+       bash "$AGENT" 1 --engine claude --full --post ) >"$WORK/run-$tag.out" 2>&1
 }
 
 body_of() { cat "$POSTED"/*.txt 2>/dev/null; }
@@ -246,16 +254,21 @@ case "$(body_of)" in *"Verdict: APPROVE"*"Findings: 0"*) ok "case 4: summary say
   *) bad "case 4: summary does not say APPROVE / Findings: 0" ;; esac
 
 # ===========================================================================
-echo "== 5. private repo: today's behaviour, byte for byte =="
+echo "== 5. private repo: the full review, with client terms masked (ASK-7002) =="
 run_post priv PRIVATE "$REVIEW_TERM"
 REV5="$(ls -t "$WORK/home-priv/.config/kipi/pr-reviews/"*.md 2>/dev/null | head -1)"
 [ -n "$REV5" ] || fail "case 5: no review file was written:
 $(tail -20 "$WORK/run-priv.out")"
-EXPECT5="$( . "$SRC_DIR/pr-verdict-lib.sh"; review_comment_body "$REV5" "REQUEST CHANGES" claude 0 )"
+# The rendered body, then the same guard mask the agent applies, under the same HOME.
+EXPECT5="$( . "$SRC_DIR/pr-verdict-lib.sh"; review_comment_body "$REV5" "REQUEST CHANGES" claude 0 \
+  | HOME="$WORK/home-priv" python3 -I "$SRC_DIR/client-name-guard.py" --redact )"
 [ "$(n_posted)" = 1 ] && ok "case 5: one comment posted" || bad "case 5: $(n_posted) comments posted"
 [ "$(body_of)" = "$EXPECT5" ] \
-  && ok "case 5: the posted body is byte-identical to review_comment_body (unchanged)" \
-  || bad "case 5: the private-repo body differs from review_comment_body"
+  && ok "case 5: the posted body is review_comment_body with terms masked" \
+  || bad "case 5: the private-repo body differs from the masked review_comment_body"
+case "$(body_of)" in *"$TERM_X"*) bad "case 5: the private comment still names the term" ;;
+  *"[client]"*) ok "case 5: the mask fired on the private comment" ;;
+  *) bad "case 5: no mask in the private comment" ;; esac
 case "$(body_of)" in *"diff --git"*) ok "case 5: the private comment still carries the full review" ;;
   *) bad "case 5: the private comment lost the review narrative" ;; esac
 case "$(status_line)" in *"context=kipi/reviewer-approved"*) ok "case 5: commit status set" ;;

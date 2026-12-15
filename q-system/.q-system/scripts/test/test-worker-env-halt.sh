@@ -23,6 +23,12 @@
 # sentinel. The harness worked; the agent produced literally nothing, because
 # the account could not answer -- and the worker charged the ISSUE for it.
 set -uo pipefail
+# NOT A BILLING TEST (ASK-4311). This suite stubs `claude` on PATH and tests its
+# own subject, so its runs take the plan path: KIPI_FLEET_API_KEYS=0 makes the
+# worker, the reviewer and the dispatcher call `env -u ANTHROPIC_API_KEY claude`
+# exactly as before the fleet door. The door has its own suites
+# (test_fleet_api_credit.py, test-dispatch-api-key-gate.sh, test-worker-usage-brake.sh).
+export KIPI_FLEET_API_KEYS=0
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_SCRIPTS="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -110,7 +116,7 @@ LIMIT_LINE="You've hit your weekly limit - resets Aug 18 at 2pm (America/Los_Ang
 make_skel() {  # make_skel <parent-dir> -> echoes the skeleton path
   local parent="$1" skel="$1/kipi-system"
   mkdir -p "$parent"
-  git init --quiet --bare "$parent/origin.git"
+  git init --quiet --bare "$parent/origin.git" && git -C "$parent/origin.git" symbolic-ref HEAD refs/heads/main
   git init --quiet "$skel"
   git -C "$skel" config user.email t@t; git -C "$skel" config user.name t
   : > "$skel/seed"; git -C "$skel" add seed; git -C "$skel" commit --quiet -m seed
@@ -233,6 +239,80 @@ if [ "$RC_A" -ne 0 ]; then
 else
   bad "the halted run exits non-zero" \
       "THE DEFECT: rc=0 makes an outage byte-identical to a healthy run, and launchd-failing goes blind"
+fi
+
+# --- A6. A FAILED EXIT TOO (ASK-3981 round 1, guarded by ASK-3989) ------------
+# A run killed at its timeout exits non-zero with whatever the agent printed, so
+# the failed-exit site posts the marker as well, and logs the whole line here.
+STUB_A6="$WORK/stub-a6"; mkdir -p "$STUB_A6"
+cp "$WORK/gh" "$STUB_A6/gh"
+cat > "$STUB_A6/claude" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "You have hit your weekly limit - resets 6am. TOKEN=XYZ123 copied out of the issue body"
+exit 1
+SH
+chmod +x "$STUB_A6/claude"
+SKEL_A6="$(make_skel "$WORK/run-a6")"
+STATE_A6="$WORK/state-a6"
+NOTIFY_A6="$WORK/notify-a6.log"
+PATH="$STUB_A6:$PATH" \
+   KIPI_SKEL="$SKEL_A6" KIPI_STATE_DIR="$STATE_A6" \
+   KIPI_LINEAR_API_URL="http://127.0.0.1:$PORT/graphql" \
+   KIPI_LINEAR_API_KEY="fixture-key-not-a-secret" \
+   KIPI_PR_REVIEWER="bash $WORK/fake-reviewer.sh" \
+   KIPI_CODEX_RUNNER="bash $WORK/fake-codex.sh" KIPI_SECOND_RUNNER_FALLBACK="" \
+   KIPI_NOTIFY="$WORK/recording-notify.sh" \
+   TEST_NOTIFY_LOG="$NOTIFY_A6" \
+   bash "$WORKER" --apply --limit 2 > "$WORK/run-a6.out" 2>&1
+ALERT_A6="$(cat "$NOTIFY_A6" 2>/dev/null)"
+if grep -qi 'weekly limit' <<<"$ALERT_A6" && ! grep -q 'XYZ123' <<<"$ALERT_A6"; then
+  ok "on a failed exit the alert names the limit and carries nothing after the marker"
+else
+  bad "on a failed exit the alert carries only the marker" "alert text: '${ALERT_A6:-<empty>}'"
+fi
+if grep -q 'runner refusal read on a failed exit (rc=[0-9]*): .*XYZ123' "$STATE_A6/linear-worker.log" 2>/dev/null; then
+  ok "...and the worker logs the whole failed-exit line on this Mac"
+else
+  bad "the worker logs the whole failed-exit line on this Mac" "no say line in $STATE_A6/linear-worker.log"
+fi
+
+# --- A5. ON A SUCCESSFUL EXIT ONLY THE MARKER TRAVELS (ASK-3981) --------------
+# Run A's limit line exits 0, so its bytes are the AGENT'S: an issue body can
+# steer them. A one-line answer shaped like a limit line used to carry its tail
+# into the Slack page and the Linear halt note. Only the closed-vocabulary marker
+# may leave the Mac now; this Mac's own log keeps the whole line.
+STUB_A5="$WORK/stub-a5"; mkdir -p "$STUB_A5"
+cp "$WORK/gh" "$STUB_A5/gh"
+cat > "$STUB_A5/claude" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "You have hit your weekly limit - resets 6am. TOKEN=XYZ123 copied out of the issue body"
+exit 0
+SH
+chmod +x "$STUB_A5/claude"
+SKEL_A5="$(make_skel "$WORK/run-a5")"
+STATE_A5="$WORK/state-a5"
+NOTIFY_A5="$WORK/notify-a5.log"
+PATH="$STUB_A5:$PATH" \
+   KIPI_SKEL="$SKEL_A5" KIPI_STATE_DIR="$STATE_A5" \
+   KIPI_LINEAR_API_URL="http://127.0.0.1:$PORT/graphql" \
+   KIPI_LINEAR_API_KEY="fixture-key-not-a-secret" \
+   KIPI_PR_REVIEWER="bash $WORK/fake-reviewer.sh" \
+   KIPI_CODEX_RUNNER="bash $WORK/fake-codex.sh" KIPI_SECOND_RUNNER_FALLBACK="" \
+   KIPI_NOTIFY="$WORK/recording-notify.sh" \
+   TEST_NOTIFY_LOG="$NOTIFY_A5" \
+   bash "$WORKER" --apply --limit 2 > "$WORK/run-a5.out" 2>&1
+ALERT_A5="$(cat "$NOTIFY_A5" 2>/dev/null)"
+if grep -qi 'weekly limit' <<<"$ALERT_A5" && ! grep -q 'XYZ123' <<<"$ALERT_A5"; then
+  ok "on rc 0 the alert names the limit and carries nothing after the marker"
+else
+  bad "on rc 0 the alert carries only the marker" "alert text: '${ALERT_A5:-<empty>}'"
+fi
+# The worker's OWN say line, not the agent output it tees: the tee alone would
+# pass this with the say line deleted (PR #644 round 1).
+if grep -q 'runner refusal read on a successful exit: .*XYZ123' "$STATE_A5/linear-worker.log" 2>/dev/null; then
+  ok "...and the worker logs the whole line on this Mac"
+else
+  bad "the worker logs the whole line on this Mac" "no say line in $STATE_A5/linear-worker.log"
 fi
 
 # ============================================================================
@@ -394,6 +474,7 @@ continue|Credit balance is too low - the top-up flow now handles it.
 halt|You've hit your weekly limit - resets Aug 18 at 2pm (America/Los_Angeles)
 halt|You've hit your 5-hour limit - resets at 2pm
 halt|Invalid API key · Please run /login
+continue|You've hit your 12345678901234567890-hour limit
 CASES
 
 # The pipe is the field separator of the two tables above, so the pipe-tail case
@@ -459,6 +540,16 @@ env_case halt "the observed line surrounded by blank lines" \
 # be silently narrowed to "exactly one line" and nothing here would notice.
 env_case halt "a two-line machine message where BOTH lines are the machine's" \
   "$(printf '%s\n%s\n' "Invalid API key" "Please run /login")"
+
+# The critical-ticket plan notice is the helper's own line (PR #875 rounds 2 and 3): a plan
+# outage behind it still halts, for an ASK id or any other prefix, and an answer behind it
+# does not.
+for _tid in ASK-5586 ENG-77; do
+  env_case halt "the critical-ticket plan notice, then a logged-out plan ($_tid)" \
+    "$(printf '%s\n%s\n' "fleet_api_key: critical ticket $_tid -- this run bills the PLAN, not the API credit (founder 2026-11-24)" "Please run /login")"
+done
+env_case continue "the critical-ticket plan notice, then a real answer" \
+  "$(printf '%s\n%s\n' "fleet_api_key: critical ticket ASK-5586 -- this run bills the PLAN, not the API credit (founder 2026-11-24)" "The fix looks right.")"
 
 # environmental_reason must recognise exactly what is_environmental recognises.
 # Two patterns drifting apart means a real outage halts with an EMPTY reason, so
@@ -735,6 +826,117 @@ else
 fi
 
 # ============================================================================
+# RUN E2 -- WHAT A CODEX OUTAGE FILES IS THE MARKER, NOT CODEX'S LINE (ASK-3988)
+# ============================================================================
+# sp-762d494b: after #644 every filing consumer sends the refusal marker only,
+# but the Codex branch still put its whole line on the page and the ticket note.
+# Codex prints a transcript, and the text after the marker on its ERROR line is
+# whatever the run printed there. A secret-shaped token after the marker must
+# reach the worker log only.
+cat > "$WORK/credits-codex.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'user\nfix the thing\n'
+printf 'ERROR: Your workspace is out of credits - TOKEN=XYZ123\n'
+exit 1
+SH
+# Its own Linear: the shared fixture answers every read with the board, so the
+# worker's note never got past linear-sync's issue lookup. This one answers the
+# lookup, accepts the comment and records every write.
+cat > "$WORK/fixture-server-e2.py" <<'PY'
+import json, os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+POSTS = os.environ["FIXTURE_POSTS"]
+def issue(ident):
+    return {"id": ident, "identifier": ident, "title": "fixture " + ident,
+            "description": "## Definition of Ready\nOutcome: x",
+            "state": {"name": "backlog", "type": "backlog"},
+            "project": {"name": "kipi-system"},
+            "labels": {"nodes": [{"name": "owner:sana"}]}}
+BOARD = [issue("ASK-811"), issue("ASK-812"), issue("ASK-813")]
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        q = json.loads(body)
+        text = q.get("query", "")
+        if text.lstrip().startswith("mutation"):
+            open(POSTS, "a").write(body + "\n")
+            data = {"commentCreate": {"success": True, "comment": {"id": "c1"}},
+                    "issueUpdate": {"success": True, "issue": {"id": "x"}}}
+        elif "teams(" in text:
+            data = {"teams": {"nodes": [{"id": "t"}]}}
+        elif "issue(id" in text:
+            want = (q.get("variables") or {}).get("id")
+            data = {"issue": next((i for i in BOARD if want in (i["id"], i["identifier"])), BOARD[0])}
+        else:
+            data = {"issues": {"nodes": BOARD, "pageInfo": {"hasNextPage": False, "endCursor": None}}}
+        out = json.dumps({"data": data}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out))); self.end_headers()
+        self.wfile.write(out)
+srv = HTTPServer(("127.0.0.1", 0), H)
+print(srv.server_port, flush=True)
+srv.serve_forever()
+PY
+run_e2() {  # run_e2 <worker> <tag>
+  local skel state port pid
+  skel="$(make_skel "$WORK/run-e2-$2")"; state="$WORK/state-e2-$2"
+  : > "$WORK/notify-e2-$2.log"; : > "$WORK/linear-posts-e2-$2.log"; : > "$WORK/port-e2"
+  FIXTURE_POSTS="$WORK/linear-posts-e2-$2.log" python3 "$WORK/fixture-server-e2.py" > "$WORK/port-e2" 2>> "$WORK/server.err" &
+  pid=$!
+  for _ in $(seq 1 100); do port="$(cat "$WORK/port-e2" 2>/dev/null)"; [ -n "${port:-}" ] && break; sleep 0.1; done
+  PATH="$STUB_E:$PATH" \
+     KIPI_SKEL="$skel" KIPI_STATE_DIR="$state" \
+     KIPI_LINEAR_API_URL="http://127.0.0.1:$port/graphql" \
+     KIPI_LINEAR_API_KEY="fixture-key-not-a-secret" \
+     KIPI_PR_REVIEWER="bash $WORK/fake-reviewer.sh" \
+     KIPI_CODEX_RUNNER="bash $WORK/credits-codex.sh" KIPI_SECOND_RUNNER_FALLBACK="" \
+     KIPI_NOTIFY="$WORK/recording-notify.sh" \
+     TEST_NOTIFY_LOG="$WORK/notify-e2-$2.log" \
+     bash "$1" --apply --limit 1 > "$WORK/run-e2-$2.out" 2>&1
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  cat "$state/linear-worker.log" >> "$WORK/run-e2-$2.out" 2>/dev/null
+}
+run_e2 "$WORKER" real
+if grep -qi 'second runner is unavailable' "$WORK/run-e2-real.out"; then
+  ok "positive self-test: run E2 classified the credits outage as the machine's"
+else
+  bad "positive self-test: run E2 reached the Codex outage branch" "$(grep -i codex "$WORK/run-e2-real.out" | tr '\n' '|' | cut -c1-400)"
+fi
+if grep -qi 'out of credits' "$WORK/notify-e2-real.log" && ! grep -q 'XYZ123' "$WORK/notify-e2-real.log"; then
+  ok "the Codex outage page carries the marker and not the text after it"
+else
+  bad "the Codex outage page carries the marker only" "$(cat "$WORK/notify-e2-real.log" | cut -c1-300)"
+fi
+if [ -s "$WORK/linear-posts-e2-real.log" ] && ! grep -q 'XYZ123' "$WORK/linear-posts-e2-real.log"; then
+  ok "no Linear write carries the text after the marker"
+else
+  bad "no Linear write carries the text after the marker" "posts: $(grep -c . "$WORK/linear-posts-e2-real.log" 2>/dev/null) with XYZ123: $(grep -c XYZ123 "$WORK/linear-posts-e2-real.log" 2>/dev/null)"
+fi
+grep -q 'XYZ123' "$WORK/run-e2-real.out" \
+  && ok "the whole line still reaches the worker log" \
+  || bad "the whole line reaches the worker log" "no XYZ123 in the log"
+# The mutant needs the whole repo shape: an --apply run builds its guard set from
+# the repo root above its scripts dir (skeleton-guard-settings.py ROOT), and a bare
+# scripts copy refused to start any agent, which read as a killed mutant. So: the
+# committed tree, with this working tree's scripts laid over it.
+MUTROOT="$WORK/mut-e2"; mkdir -p "$MUTROOT"
+git -C "$REPO_SCRIPTS/../../.." archive HEAD | tar -x -C "$MUTROOT"
+cp -R "$REPO_SCRIPTS/." "$MUTROOT/q-system/.q-system/scripts/"
+cp "$REPO_SCRIPTS/../terminal-states.json" "$MUTROOT/q-system/.q-system/terminal-states.json"
+MUT_E2="$MUTROOT/q-system/.q-system/scripts"
+sed 's/CODEX_ENV_FILED="$(codex_env_marker "$CODEX_OUT" "$crc")"/CODEX_ENV_FILED="$(codex_env_reason "$CODEX_OUT" "$crc")"/' \
+  "$WORKER" > "$MUT_E2/linear-worker.sh"
+if cmp -s "$WORKER" "$MUT_E2/linear-worker.sh"; then
+  bad "mutant E2: anchor" "the filing site no longer calls codex_env_marker"
+else
+  run_e2 "$MUT_E2/linear-worker.sh" mut
+  grep -qi 'second runner is unavailable' "$WORK/run-e2-mut.out" && grep -q 'XYZ123' "$WORK/notify-e2-mut.log" \
+    && ok "mutant killed: filing codex_env_reason puts XYZ123 on the page, so E2 can go red" \
+    || bad "mutant E2 survived" "notify: $(cut -c1-200 "$WORK/notify-e2-mut.log") | out: $(grep -iE 'codex|second runner|INFRA' "$WORK/run-e2-mut.out" | head -c 500 | tr '\n' '|')"
+fi
+
+# ============================================================================
 # RUN F -- NEGATIVE FIXTURE for run E: an honest Codex refusal STILL parks
 # ============================================================================
 # Without this, "never park on a Codex refusal" would be a silent way to pass
@@ -803,9 +1005,11 @@ fi
 # Asserted on the primitive rather than only through the worker because "exactly
 # one of N concurrent processes wins" is the whole claim, and eight racing
 # subshells can assert it in milliseconds where eight racing workers could not be
-# made deterministic. mkdir is the atomicity: it is a single syscall that either
-# creates the directory or fails because it exists, with no read-then-write window
+# made deterministic. The atomicity is one exclusive create: a single syscall that
+# either makes the claim or fails because it exists, with no read-then-write window
 # for a second process to land in (a `[ -f ] && >` claim has exactly that window).
+# That syscall is NOT the mkdir binary everywhere: uutils mkdir (Ubuntu 26.04) has
+# the window inside it (ASK-3968). H2 below loses that race on purpose.
 CLAIM_STATE="$WORK/claim-race"; mkdir -p "$CLAIM_STATE"
 CLAIM_WINNERS="$WORK/claim-winners"; : > "$CLAIM_WINNERS"
 CLAIM_PIDS=""
@@ -850,6 +1054,96 @@ if command -v env_alert_release >/dev/null 2>&1 || type env_alert_release >/dev/
   fi
 else
   bad "a released claim can be taken again" "env_alert_release is not defined"
+fi
+
+# --- H2. a mkdir that says yes to a claim that already stands --------------
+# ASK-3968. H went red on about 1 in 10 ubuntu-latest runs once the runners
+# moved to Ubuntu 26.04 (7 of about 74 validate runs, 2026-11-01 to 11-08), and
+# never on a Mac. That mkdir is uutils coreutils: it checks for the path, then
+# calls mkdir(2), and an EEXIST that lands INSIDE that window is reported as
+# success, so two racers that both pass the check both exit 0. A path that already
+# stood at the check is still refused (23 to 34 bad trials of 300, not 300 of 300).
+# H sees the window only when the scheduler lines two racers up, so it passes by
+# luck 9 runs in 10. This shim makes the window permanent, the worst case: it
+# makes the directory when it is missing and reports success either way. Two
+# claims in a row under it must still give exactly one winner, on any OS.
+REAL_MKDIR="$(command -v mkdir)"
+SHIM_BIN="$WORK/lost-race-bin"; "$REAL_MKDIR" -p "$SHIM_BIN"
+cat > "$SHIM_BIN/mkdir" <<SH
+#!/usr/bin/env bash
+"$REAL_MKDIR" "\$@" 2>/dev/null
+exit 0
+SH
+chmod +x "$SHIM_BIN/mkdir"
+H2_STATE="$WORK/claim-lost-race"; "$REAL_MKDIR" -p "$H2_STATE/already-here"
+if ( PATH="$SHIM_BIN:$PATH"; mkdir "$H2_STATE/already-here" ) 2>/dev/null; then
+  ok "positive self-test: the shim mkdir reports success on a path that exists"
+else
+  bad "positive self-test: the shim mkdir reports success on a path that exists" \
+      "the shim is not the mkdir the lib runs, so H2 below would prove nothing"
+fi
+H2_WINS=0
+for _i in 1 2; do
+  if ( PATH="$SHIM_BIN:$PATH"; . "$REPO_SCRIPTS/env-failure-lib.sh"; env_alert_claim "$H2_STATE" ) 2>/dev/null; then
+    H2_WINS=$((H2_WINS+1))
+  fi
+done
+if [ "$H2_WINS" -eq 1 ]; then
+  ok "a mkdir that says yes to a standing claim still lets exactly 1 process page"
+else
+  bad "a mkdir that says yes to a standing claim still lets exactly 1 process page" \
+      "got $H2_WINS winner(s). 2 means the holder write clobbers, so the uutils lost race pages twice."
+fi
+
+# --- H3. ...and a holder that cannot be written still pages -----------------
+# The tie-break may only silence a run that LOST, never one whose holder write
+# failed for another reason: a missing page is the worse failure (NO STATE DIR
+# MEANS PAGE, env-failure-lib.sh). This shim makes the claim read-only, so the
+# holder write fails and leaves no holder behind.
+SHIM_RO="$WORK/readonly-claim-bin"; "$REAL_MKDIR" -p "$SHIM_RO"
+cat > "$SHIM_RO/mkdir" <<SH
+#!/usr/bin/env bash
+"$REAL_MKDIR" "\$@" || exit \$?
+for _a in "\$@"; do :; done
+case "\$_a" in */$ENV_ALERT_CLAIM_NAME) chmod 0555 "\$_a" ;; esac
+exit 0
+SH
+chmod +x "$SHIM_RO/mkdir"
+H3_STATE="$WORK/claim-unwritable"
+if ( PATH="$SHIM_RO:$PATH"; . "$REPO_SCRIPTS/env-failure-lib.sh"; env_alert_claim "$H3_STATE" ) 2>/dev/null; then H3_RC=0; else H3_RC=1; fi
+if [ -d "$H3_STATE/$ENV_ALERT_CLAIM_NAME" ] && [ ! -e "$H3_STATE/$ENV_ALERT_CLAIM_NAME/holder" ]; then
+  ok "positive self-test: the claim was made and its holder write really failed"
+else
+  bad "positive self-test: the claim was made and its holder write really failed" \
+      "no claim, or a holder was written anyway (running as root?), so H3 below would prove nothing"
+fi
+if [ "$H3_RC" -eq 0 ]; then
+  ok "a claim whose holder cannot be written still pages (the tie-break is not a mute)"
+else
+  bad "a claim whose holder cannot be written still pages (the tie-break is not a mute)" \
+      "THE SILENT OUTAGE: a failed holder write was read as a lost race, so nobody pages"
+fi
+chmod 0755 "$H3_STATE/$ENV_ALERT_CLAIM_NAME" 2>/dev/null || true
+
+# --- H4. ...and under that mkdir an EXPIRED claim is still taken over ---------
+# PR #633 round 1, major. The max-age takeover hung off mkdir's exit code, so a
+# mkdir that says yes over an existing claim skipped it, the O_EXCL holder write
+# then found the old holder, and the run stayed quiet: an outage claimed two days
+# ago kept every later outage silent for good. Under the H2 shim (the window
+# made permanent), a claim older than its max age must page exactly once.
+H4_STATE="$WORK/claim-expired-shim"; "$REAL_MKDIR" -p "$H4_STATE/$ENV_ALERT_CLAIM_NAME"
+printf 'pid=1 claimed_at=old epoch=%s\n' "$(( $(date +%s) - 172800 ))" > "$H4_STATE/$ENV_ALERT_CLAIM_NAME/holder"
+H4_WINS=0
+for _i in 1 2; do
+  if ( PATH="$SHIM_BIN:$PATH"; . "$REPO_SCRIPTS/env-failure-lib.sh"; env_alert_claim "$H4_STATE" 86400 ) 2>/dev/null; then
+    H4_WINS=$((H4_WINS+1))
+  fi
+done
+if [ "$H4_WINS" -eq 1 ]; then
+  ok "under a mkdir that says yes, an expired claim is taken over and pages exactly once"
+else
+  bad "under a mkdir that says yes, an expired claim is taken over and pages exactly once" \
+      "got $H4_WINS. 0 is the permanent silence: the expired claim was never taken over."
 fi
 
 # --- G. two dispatcher runs, one machine, one page --------------------------

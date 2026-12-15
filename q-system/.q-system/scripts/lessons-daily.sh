@@ -218,6 +218,18 @@ lessons_half() {
   printf '%s' "$SUMMARY" | python3 -c "import json,sys; json.load(sys.stdin)" 2>/dev/null \
     || { lessons_fail "lessons-distill.py emitted no parseable JSON summary"; return 1; }
 
+  # STARVATION INPUT (ASK-3516). `scanned` counts NEW un-ledgered sources and is zero
+  # on a normal quiet night, so alarming on it filed a permanent ticket for routine
+  # operation (PR #572 review). `candidates` counts every source at intake, ledgered
+  # or not: zero only when the intake itself is empty or its dirs are gone. Recorded
+  # only when the distiller reported an integer, so a HELD run (stub summary, no key)
+  # or a stubbed distiller never writes a false zero. loop_starvation.py owns the
+  # ledger and the alert text (emitter named there); it always exits 0.
+  CAND=$(field "d['candidates'] if isinstance(d.get('candidates'), int) and not isinstance(d.get('candidates'), bool) else ''")
+  if [ -n "$CAND" ]; then
+    python3 "$SKEL/q-system/.q-system/scripts/loop_starvation.py" record lessons-daily "$CAND" >> "$LOG" 2>&1 || true
+  fi
+
   PUB=$(field "len(d.get('published',[]))");  PUB=${PUB:-0}
   HELD=$(field "len(d.get('held',[]))");      HELD=${HELD:-0}
   TITLES=$(field "'; '.join(d.get('published',[])[:5])")
@@ -231,6 +243,25 @@ lessons_half() {
     QUIET=1
   fi
 
+  # K5 (ASK-4339): every changed lesson goes through the same validator the hook runs, so a
+  # lesson that reached disk by any route other than lessons-distill.py (which pre-validates)
+  # is named in the log and the alert. REPORT, not refuse: the daily job has no safe way to
+  # drop a lesson whose ledger row already says published, and a stopped job strands the
+  # fleet fan-out (ASK-2736). The validator also prints the debt number into the log.
+  VALIDATOR="$SKEL/q-system/.q-system/scripts/lessons-validator.py"
+  LESSON_REFUSED=""
+  if [ -f "$VALIDATOR" ]; then
+    VOUT="$(python3 "$VALIDATOR" --check-changed "$LREPO" 2>>"$LOG")" && VRC=0 || VRC=$?
+    [ -n "$VOUT" ] && echo "$(TS) $VOUT" >> "$LOG"
+    if [ "$VRC" -ne 0 ]; then
+      LESSON_REFUSED="$(printf '%s\n' "$VOUT" | grep -c 'lessons-validator refused' || true)"
+      # A crash prints no "refused" line; a non-zero exit must still reach the alert.
+      [ "$LESSON_REFUSED" = "0" ] && LESSON_REFUSED=1
+    fi
+  else
+    echo "$(TS) lessons-validator.py missing: lessons not validated this run" >> "$LOG"
+  fi
+
   # Persist new lessons + ledger in the skeleton, then fan to the fleet.
   if [ -n "${KIPI_PERSIST_CMD:-}" ]; then
     bash -c "$KIPI_PERSIST_CMD" || true
@@ -242,8 +273,8 @@ lessons_half() {
     # the Linear gate passes it legitimately and counts it in the bypass ledger.
     # A refused commit is a failed run, same wire as a failed propagation
     # (ASK-182, lines above): the alert says so and the job exits 1, so Linear
-    # sees it. The job is WEEKLY (plist Weekday 1), so a silent refusal would
-    # leave a week of lessons uncommitted with nobody told (PR review, ASK-2290).
+    # sees it. A silent refusal would leave lessons uncommitted with nobody told,
+    # run after run (PR review, ASK-2290; the job is daily since ASK-3574).
     # "Nothing staged" is not a failure: held lessons are gitignored (ASK-2278),
     # so a held-only run legitimately has nothing to commit.
     # Pinned by test/test-lessons-daily-commit-hooks.sh.
@@ -291,7 +322,7 @@ lessons_half() {
   if [ "$PUBLISH_MODE" = pr ] && [ "${COMMITTED:-0}" = 1 ]; then
     KEEP_WT=1
     BR="auto/lessons-$(date +%Y%m%d)-$(git -C "$LREPO" rev-parse --short HEAD)"
-    PR_BODY="Automated weekly lessons from lessons-daily.sh: ${PUB} published, ${HELD} held. Titles: ${TITLES:-none}"
+    PR_BODY="Automated lessons from lessons-daily.sh: ${PUB} published, ${HELD} held. Titles: ${TITLES:-none}"
     # THE PUSH GUARD (review of PR #551, round 4). This repo is public and a push is
     # permanent. On 2026-10-04 a Stop hook committed a non-lesson file onto the
     # cloud routine's lessons branch after its staged-set check, and it reached
@@ -305,6 +336,10 @@ lessons_half() {
     elif ! PR_URL="$(cd "$LREPO" && gh pr create --base main --head "$BR" \
            --title "$COMMIT_MSG" --body "$PR_BODY" 2>>"$LOG")"; then
       PUBLISH="FAILED (branch $BR pushed, PR not opened)"
+    # The fleet's one spec check runs before every arm (ASK-4947): a lessons PR
+    # touches no spec, so this passes, and it stays true if that ever changes.
+    elif ! SPEC_GATE_LINE="$(python3 "$SKEL/q-system/.q-system/scripts/spec-merge-gate.py" "$PR_URL" --dir "$LREPO" 2>&1)"; then
+      PUBLISH="FAILED ($PR_URL opened, not armed: ${SPEC_GATE_LINE:-spec-merge-gate.py refused})"
     elif ! ( cd "$LREPO" && gh pr merge "$PR_URL" --auto --squash ) >> "$LOG" 2>&1; then
       PUBLISH="FAILED ($PR_URL opened, auto-merge not armed)"
     else
@@ -372,8 +407,46 @@ sync_skel_to_main() {
     echo "$(TS) skeleton main has commits origin/main lacks: left alone" >> "$LOG"
     return 0
   fi
+  # auto-commit.py leaves session memory uncommitted on the skeleton's main (ASK-3525);
+  # a dirty memory file origin also changed would refuse the fast-forward, so it is
+  # copied aside and restored to HEAD first. Never fatal: a failure only logs.
+  HOLD_OUT="$(python3 "$SKEL/q-system/.q-system/scripts/skeleton-memory-hold.py" --repo "$SKEL" 2>&1 || true)"
+  if [ -n "$HOLD_OUT" ]; then
+    printf '%s\n' "$HOLD_OUT" >> "$LOG"
+    # A reverted live memory file must reach Sana's queue, not only this log.
+    bash "$SKEL/q-system/.q-system/scripts/slack-notify.sh" \
+      "lessons-daily: skeleton files held before fast-forward (memory, or content origin already carries), copies in .git/kipi-memory-held: $(printf '%s' "$HOLD_OUT" | tr '\n' ' ' | cut -c1-300)" >> "$LOG" 2>&1 || true
+  fi
   git -C "$SKEL" merge --ff-only -q origin/main >> "$LOG" 2>&1 \
     || echo "$(TS) fast-forward of skeleton main refused (see above)" >> "$LOG"
+}
+
+# SKIP A FAN-OUT THAT WOULD CHANGE NOTHING (ASK-6862). Measured 2026-12-11: a
+# rerun at 08:24 PT, after the 08:00 run synced all 14 instances to one SHA,
+# printed "OK (already up to date)" for each and still took about 60 minutes.
+# fleet_sweep_current.py reads the updater's own sweep ledger (no new tracker)
+# and exits 0 only when the newest full real sweep shipped origin/main's SHA with
+# no failure, skip or red gate, inside 20h. Anything unknown runs the fan-out.
+# A stubbed KIPI_PROPAGATE_CMD with no KIPI_FLEET_SWEEP_HISTORY never reads the
+# live ledger: those suites keep the old always-fan-out behaviour.
+fleet_already_current() {
+  local hist="${KIPI_FLEET_SWEEP_HISTORY:-}"
+  if [ -z "$hist" ]; then
+    if [ -n "${KIPI_PROPAGATE_CMD:-}" ] || [ -n "${PYTEST_CURRENT_TEST:-}" ]; then return 1; fi
+    # Same fixture rule as the ledger's writer (kipi-update.sh record_sweep_history):
+    # a skeleton in a temp dir is a test copy and never reads the live ledger.
+    case "$SKEL/" in /tmp/*|/private/tmp/*|/var/folders/*|/private/var/folders/*) return 1 ;; esac
+    case "$SKEL/" in "${TMPDIR:-/nonexistent-tmpdir}"*) return 1 ;; esac
+    hist="$HOME/.config/kipi/fleet-sweep-history.jsonl"
+  fi
+  local why rc
+  why="$(python3 "$SKEL/q-system/.q-system/scripts/fleet_sweep_current.py" \
+    --repo "${KIPI_FANOUT_REPO:-$SKEL}" --history "$hist" \
+    --max-age-hours "${KIPI_FANOUT_SKIP_MAX_AGE_HOURS:-20}" 2>>"$LOG")"; rc=$?
+  # One line either way, so a rerun's log says why it did or did not fan out.
+  if [ "$rc" -eq 0 ]; then echo "$(TS) fan-out skipped: $why" >> "$LOG"; return 0; fi
+  echo "$(TS) fan-out runs: ${why:-fleet_sweep_current.py rc=$rc, no reason printed}" >> "$LOG"
+  return 1
 }
 
 # --- streak bookkeeping: lessons_streak.py is the ONLY writer of the streak file
@@ -389,7 +462,8 @@ if [ "${PERSIST:-}" = "FAILED" ] && [ "$PUBLISH_MODE" != pr ]; then
   PROP="no propagation (lessons commit did not land)"
 elif [ "$PUB" -gt 0 ] || [ "$PUBLISH_MODE" = pr ]; then  # PR mode fans out main every run (ASK-2736)
   [ "$PUBLISH_MODE" = pr ] && sync_skel_to_main
-  if [ -n "${KIPI_PROPAGATE_CMD:-}" ]; then
+  if fleet_already_current; then PROP="fleet already current"
+  elif [ -n "${KIPI_PROPAGATE_CMD:-}" ]; then
     if bash -c "$KIPI_PROPAGATE_CMD" >> "$LOG" 2>&1; then PROP="propagated to fleet"; else PROP="propagate FAILED"; fi
   else
     if ( cd "$SKEL" && bash kipi-update.sh >> "$LOG" 2>&1 ); then PROP="propagated to fleet"; else PROP="propagate FAILED"; fi
@@ -422,7 +496,8 @@ if [ "$PROP" = "propagate FAILED" ]; then
       fi
       ;;
   esac
-elif [ "$PROP" = "propagated to fleet" ]; then
+# A skipped fan-out is a success: the ledger row it trusted is a green full sweep.
+elif [ "$PROP" = "propagated to fleet" ] || [ "$PROP" = "fleet already current" ]; then
   IFS=$'\t' read -r _NEW PREV_STREAK <<< "$(streak bump --outcome ok 2>>"$LOG")"
   case "$PREV_STREAK" in
     ''|*[!0-9]*) echo "$(TS) STREAK BUMP FAILED on the ok path (output: '${_NEW:-}'); the streak file needs a look" >> "$LOG" ;;
@@ -439,10 +514,11 @@ PROP_TXT="$PROP"
 MSG="Fleet learning ($(date +%Y-%m-%d)): ${PUB} new lesson(s), ${PROP_TXT}"
 [ "$PUB" -gt 0 ] && [ -n "${TITLES:-}" ] && MSG="$MSG — ${TITLES}"
 [ "$HELD" -gt 0 ] && MSG="$MSG · ${HELD} held for review (possible client data, see lesson-candidates/)"
+[ -n "${LESSON_REFUSED:-}" ] && [ "${LESSON_REFUSED:-0}" != "0" ] && MSG="$MSG · lessons-validator refused changed lesson(s), see log"
 case "$PROP" in "propagate FAILED"*) MSG="$MSG · propagation FAILED, see log" ;; esac
 [ "${PERSIST:-}" = "FAILED" ] && MSG="$MSG · lessons commit FAILED (hook refusal or git error), not persisted, see log"
 [ "$PUBLISH_MODE" = pr ] && [ "${PERSIST:-}" = "FAILED" ] && MSG="$MSG · lessons left in $LREPO"
-[ -n "${PR_URL:-}" ] && [ -z "${PUBLISH:-}" ] && MSG="$MSG · this run's lessons are in $PR_URL, not in that update; they go out with the first weekly update after it merges"
+[ -n "${PR_URL:-}" ] && [ -z "${PUBLISH:-}" ] && MSG="$MSG · this run's lessons are in $PR_URL, not in that update; they go out with the first daily run after it merges"
 [ -n "${PUBLISH:-}" ] && MSG="$MSG · lessons publish $PUBLISH, lessons are in $LREPO"
 # The reason the alert never gave for six weeks (ASK-2736): name the branch.
 case "$PROP" in "propagate FAILED"*)
@@ -453,8 +529,8 @@ esac
 [ -n "$LESSONS_FAIL" ] && MSG="$MSG · lessons FAILED: $LESSONS_FAIL"
 # Silent when nothing new and the weekly update went out: the header contract.
 # A held run is never silent: nothing was distilled and someone has to act.
-if [ "${QUIET:-0}" = 1 ] && [ "$PROP" = "propagated to fleet" ] && [ -z "${HOLD:-}" ]; then
-  echo "$(TS) quiet week: fleet updated from main, nothing new, not slacked" >> "$LOG"
+if [ "${QUIET:-0}" = 1 ] && { [ "$PROP" = "propagated to fleet" ] || [ "$PROP" = "fleet already current" ]; } && [ -z "${HOLD:-}" ]; then
+  echo "$(TS) quiet week: ${PROP_TXT}, nothing new, not slacked" >> "$LOG"
 else
   notify "$MSG"
   echo "$(TS) slacked: $MSG" >> "$LOG"

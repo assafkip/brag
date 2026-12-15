@@ -28,6 +28,12 @@
 # Isolation: everything runs in a mktemp dir; never touches the live
 # ~/.config/kipi/pr-reviews or the spillover ledger.
 set -uo pipefail
+# NOT A BILLING TEST (ASK-4311). This suite stubs `claude` on PATH and tests its
+# own subject, so its runs take the plan path: KIPI_FLEET_API_KEYS=0 makes the
+# worker, the reviewer and the dispatcher call `env -u ANTHROPIC_API_KEY claude`
+# exactly as before the fleet door. The door has its own suites
+# (test_fleet_api_credit.py, test-dispatch-api-key-gate.sh, test-worker-usage-brake.sh).
+export KIPI_FLEET_API_KEYS=0
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 LIB="$ROOT/q-system/.q-system/scripts/pr-verdict-lib.sh"
 . "$ROOT/q-system/.q-system/scripts/repo-slug-lib.sh"
@@ -44,6 +50,23 @@ ok()   { PASS=$((PASS + 1)); echo "  ok: $1"; }
 . "$LIB"
 
 WORK="$(mktemp -d)"
+# THE LANE RULE READS NOTHING LIVE HERE (ASK-4095): an empty ticket table and
+# lanes dir, so no run reaches Linear or the real ~/.config/kipi/lanes.
+printf '{}' > "$WORK/lane-tickets.json"; mkdir -p "$WORK/lanes"
+export KIPI_LANE_TICKETS="$WORK/lane-tickets.json" KIPI_LANES_DIR="$WORK/lanes"
+# THE NEW-SETUP GATE GRADES A FIXTURE REGISTRY, NEVER THE LIVE ONE (sp-373ec4cd).
+# The real pr-review-agent.sh runs in this suite, and since ASK-6893 it calls
+# new-setup-gate.sh first. A fixture repo has no resolvable origin, so the
+# reviewer falls back to its own checkout, a kipi-system worktree. The check then
+# read the LIVE ~/projects/kipi-system registry with the fixture HOME, found no
+# installed_plugins.json, and refused at exit 2. The gate skips on CI, so CI
+# stayed green while every local run failed the ASK-5847 check (rc=2, not rc=0).
+# Here the registry names only a fixture skeleton, so no repo under test is a
+# fleet repo, and the check never reads or refreshes the live plugin install.
+# The gate itself is covered by tests/test_new_setup_check.py.
+mkdir -p "$WORK/nsg-skel" "$WORK/nsg-home"
+printf '{"skeleton":{"path":"%s"},"instances":[]}\n' "$WORK/nsg-skel" > "$WORK/nsg-skel/instance-registry.json"
+export KIPI_SKELETON="$WORK/nsg-skel" KIPI_NEW_SETUP_HOME="$WORK/nsg-home"
 trap 'rm -rf "$WORK"' EXIT
 
 # --- fixture: VERBATIM slice, real PR #11 round-2 review (2026-07-26) --------
@@ -383,14 +406,16 @@ ok "reviewer writes through review_md_path and counts with its own slug"
 # Interpretive rules cannot be hook-enforced (the model decides how it grades),
 # so the deterministic slice is: the anchors are present, and the round rule is
 # conditional on round > 1. A prompt that silently loses them is the failure.
-for anchor in 'blocker' 'major' 'minor' 'nit' 'BLAST RADIUS and RECOVERABILITY'; do
-  grep -q -- "$anchor" "$REVIEWER" || fail "severity anchor '$anchor' missing from reviewer prompt"
+# Case-insensitive since the ASK-6627 rollout: the pass 3 prompt says the same anchors
+# in sentence case, because shouted words were the booster style it removed.
+for anchor in 'blocker' 'major' 'minor' 'nit' 'blast radius and recoverability'; do
+  grep -qi -- "$anchor" "$REVIEWER" || fail "severity anchor '$anchor' missing from reviewer prompt"
 done
 ok "severity anchors present (blast-radius definitions for all 4 levels)"
 
 grep -q 'ROUND_RULE' "$REVIEWER"      || fail "reviewer has no round-scoped rule block"
-grep -q 'still LIVE\|STILL LIVE' "$REVIEWER" || fail "re-raise rule (repro-or-drop on repeat findings) missing"
-grep -q 'Do not escalate severity across rounds' "$REVIEWER" \
+grep -qi 'still live' "$REVIEWER" || fail "re-raise rule (repro-or-drop on repeat findings) missing"
+grep -q 'Keep the severity an earlier round gave' "$REVIEWER" \
   || fail "severity-escalation guard missing: a minor could be re-filed as a major next round"
 ROUND_IF="$(grep -n 'if \[ "\$ROUND" -gt 1 \]' "$REVIEWER" | head -1)"
 [ -n "$ROUND_IF" ] || fail "round rule must be gated on ROUND > 1 (round 1 has nothing to re-litigate)"
@@ -470,7 +495,7 @@ trap 'rm -rf "$WORK" "$W2"' EXIT
 unset KIPI_LINEAR_CLAIMS KIPI_SESSION_ID CLAUDE_SESSION_ID 2>/dev/null || true
 G() { git -c user.email=t@t.t -c user.name=t "$@"; }
 
-git init -q --bare "$W2/origin"
+git init -q --bare "$W2/origin" && git -C "$W2/origin" symbolic-ref HEAD refs/heads/main
 git init -q "$W2/skel"
 G -C "$W2/skel" commit -q --allow-empty -m c1
 git -C "$W2/skel" branch -M main
@@ -551,9 +576,15 @@ gh_says() {
   cat > "$STUB/gh" <<EOF
 #!/usr/bin/env bash
 case "\$*" in
+  # The reviewer refuses an --issue its PR does not name (ASK-6916); the branch
+  # read names it. CI caught this as rc=1 on the ASK-5847 check.
+  *"headRefName,body"*)                        printf 'sana/ask-aaa\n\n' ;;
   "pr list"*)                                  echo $1 ;;
   "pr view $1 --json mergeStateStatus"*)       echo $2 ;;
   "pr view $1 --json headRefOid"*)             echo ${3:-} ;;
+  # The reviewer refuses a 0-byte pr.diff on every route since ASK-6292, so the
+  # review these rows count must read a non-empty one.
+  "pr diff"*)                                  printf 'diff --git a/x b/x\n' ;;
 esac
 exit 0
 EOF
@@ -619,16 +650,19 @@ ok "at the cap the worker refuses to dispatch another rebase round"
 # worker declines, so on its own it cannot tell "the cap held" from "the fixture
 # was broken and it skipped as unreviewed" -- the exact vacuous-test defect the
 # round-3 review found in the prior art (finding 2).
-grep -q "conflict round(s) -- a human resolves this one" "$W2/cap1.out" \
+grep -q "conflict round(s) -- cap-ladder.py takes this cap" "$W2/cap1.out" \
   || fail "the cap run skipped for the WRONG REASON. It must stop at the conflict cap,
       not at gate 20 (unreviewed). The worker said: $(grep -i skip "$W2/cap1.out" | head -1)"
 ok "it stopped at the conflict cap, not as unreviewed"
 
-PAGES="$({ grep -c . "$W2/pages.txt" 2>/dev/null || echo 0; } | head -1)"
-[ "$PAGES" = "1" ] \
-  || fail "expected EXACTLY 1 page across 2 runs at the cap, got $PAGES: $(cat "$W2/pages.txt")"
-grep -q "needs a human" "$W2/pages.txt" || fail "the page does not say a human is needed"
-ok "exactly one page across two runs at the cap (no per-cycle noise)"
+# THE CAP HANDS OFF, IT DOES NOT PAGE (ASK-3824). conflict_paged is what
+# cap-ladder.py reads, so it must be set; the page it used to gate went into the
+# alert lane and asked a person to act, so there must be none.
+[ ! -s "$W2/pages.txt" ] \
+  || fail "the conflict cap still paged; cap-ladder.py owns it now: $(cat "$W2/pages.txt")"
+[ "$("$REAL_PY" -c "import json;print(json.load(open('$S_CAP/linear-worker-attempts.json'))['ASK-AAA'].get('conflict_paged',False))")" = "True" ] \
+  || fail "conflict_paged is not set, so cap-ladder.py cannot see this cap"
+ok "at the cap: no page across two runs, and conflict_paged is set for cap-ladder.py"
 
 # --- G. approved + CLEAN must still be left alone ----------------------------
 # The other half: this fix must not turn every approved PR into a rework loop.
@@ -662,7 +696,7 @@ ok "approved + CLEAN is left alone at gate 10, and pages nobody"
 make_repo() {
   local d="$1"
   mkdir -p "$d"
-  git init -q --bare "$d/origin"
+  git init -q --bare "$d/origin" && git -C "$d/origin" symbolic-ref HEAD refs/heads/main
   git init -q "$d/skel"
   G -C "$d/skel" commit -q --allow-empty -m "base commit"
   git -C "$d/skel" branch -M main
@@ -724,10 +758,14 @@ ok "the worktree stands on the PR's branch"
 # Finding 4: a rebased diff DOES get re-reviewed (the diff changed, so the old
 # APPROVE no longer describes it). Pinned so a later "save the review budget"
 # change cannot silently ship an unreviewed force-push.
-LH="$S_HEAD/linear-worker-attempts.json"
-[ "$("$REAL_PY" -c "import json;print(json.load(open('$LH'))['ASK-AAA'].get('rounds',0))")" = "1" ] \
+# Read from the worker's "review PR #N ... (round K)" line, not the ledger's
+# `rounds`: since ASK-5847 a round is recorded only when the reviewer wrote a
+# verdict, and this fixture's reviewer stub writes none.
+grep -q 'review PR #781 for ASK-AAA (round 1)' "$W2/head.out" \
   || fail "the rebased diff was not re-reviewed; a force-push nobody looked at ships under the OLD verdict"
-ok "a rebase round's resulting diff is re-reviewed (round recorded)"
+grep -q 'the reviewer wrote no verdict for PR #781 (rc=0); review round not counted' "$W2/head.out" \
+  || fail "a review that wrote no verdict was counted as a round (ASK-5847)"
+ok "a rebase round's resulting diff is re-reviewed, and a no-verdict review is not counted"
 
 # --- I. a skipped run must not spend the conflict budget ---------------------
 # PR #25 review, finding 2 (major). The bump used to run at the gate, before the
@@ -1090,6 +1128,7 @@ EOF
 printf '%s\n' "\$*" >> "$d/gh-calls.log"
 case "\$1 \$2" in
   "pr view")    printf '$oid\tstatus emission under test\n' ;;
+  "pr diff")    printf 'diff --git a/x b/x\n' ;;   # a 0-byte diff is refused since ASK-6292
   "pr comment") [ "$mode" = "fail-comment" ] && exit 1
                 printf '$COMMENT_URL_FIXTURE\n' ;;
   "api -X")     [ "$mode" = "fail-status" ] && exit 1
@@ -1313,7 +1352,7 @@ run_converge() { run_converge_at "$W2/skel" "$1" "$2" "${3:-1}"; }
 receipt_world() {
   local dir="$1" n="$2"
   mkdir -p "$dir"
-  git init -q --bare "$dir/origin"
+  git init -q --bare "$dir/origin" && git -C "$dir/origin" symbolic-ref HEAD refs/heads/main
   git init -q "$dir/skel"
   G -C "$dir/skel" commit -q --allow-empty -m c1
   git -C "$dir/skel" branch -M main
@@ -1722,7 +1761,7 @@ done
 $(sed 's/^/        /' "$W2/p3-1.out")"
 ok "gate 40 stops after its round budget (2), not once per scheduled run forever"
 
-grep -q "drift round(s) -- a human resolves this one" "$W2/p3-5.out" \
+grep -q "drift round(s) -- review-redrive.py re-offers it for review" "$W2/p3-5.out" \
   || fail "the capped run skipped for the WRONG REASON: it must stop at the DRIFT cap, not at
       gate 10 or gate 20. It said: $(grep -i skip "$W2/p3-5.out" | head -1)"
 ok "it stopped at the drift cap, not as approved or unreviewed"
@@ -2095,7 +2134,8 @@ EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$d/gh-calls.log"
 case "\$1 \$2" in
-  "pr diff")    [ "$mode" = "fail-diff" ] && exit 1 ;;   # the PR context fetch (2026-10-13)
+  "pr diff")    [ "$mode" = "fail-diff" ] && exit 1
+                printf 'diff --git a/x b/x\n' ;;   # the PR context fetch (2026-10-13); 0 bytes is refused since ASK-6292
   "pr view")    printf '$oid\tsecond opinion under test\n' ;;
   "pr comment") printf '$COMMENT_URL_FIXTURE\n' ;;
 esac
@@ -2304,6 +2344,12 @@ cat "$Q3/codex-body.txt"
 EOF
 printf '%s' "$CODEX_NOISY_APPROVE" > "$Q3/codex-body.txt"
 chmod +x "$Q3/bin/codex"
+# THE ROUND CAP IS LIFTED FOR THE RECOVERY RUNS (ASK-3824). Q3 already holds 3
+# usable rounds, so with the default cap of 3 this 4th call refused at the cap
+# BEFORE codex was asked, and the cap's own ticket was the "second page" this
+# case counted. It passed without ever reaching the recovery path. The cap no
+# longer pages (cap-ladder.py reads its marker), which is what exposed it.
+export KIPI_REVIEW_MAX_ROUNDS=99
 run_engine_reviewer "$Q3" --post --engine codex
 [ "$(pages_in "$Q3")" = "2" ] \
   || fail "codex recovered and the founder was never told independence was restored (pages:
@@ -2314,6 +2360,10 @@ run_engine_reviewer "$Q3" --post --engine codex
 [ "$(pages_in "$Q3")" = "2" ] \
   || fail "a healthy run re-paged recovery: $(cat "$Q3/pages.txt")"
 ok "recovery pages once on the way out of degraded mode, then goes quiet"
+grep -q "independent" "$Q3/pages.txt" && ! grep -q "round cap" "$Q3/pages.txt" \
+  || fail "the second page is not the recovery page: $(cat "$Q3/pages.txt")"
+ok "the second page is the recovery page itself, not a cap ticket"
+unset KIPI_REVIEW_MAX_ROUNDS
 
 # --- Q7. the ADVISORY engine cannot answer for the gate -----------------------
 # The INVARIANT is direction-free and is the reason this case exists: whichever
@@ -2609,6 +2659,9 @@ gh_arm() {
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$ARMLOG"
 case "\$*" in
+  # The reviewer refuses an --issue its PR does not name (ASK-6916); the branch
+  # read names it. CI caught this as rc=1 on the ASK-5847 check.
+  *"headRefName,body"*)                        printf 'sana/ask-aaa\n\n' ;;
   "pr list"*)                                  echo $1 ;;
   "pr view $1 --json mergeStateStatus"*)       echo $2 ;;
   "pr view $1 --json headRefOid"*)             echo $3 ;;
@@ -2747,7 +2800,7 @@ ok "the closing line on an armed PR says GitHub merges it, not a human"
 # the arm has to fire on THAT number.
 R_ARM2="$W2/repo-arm2"
 mkdir -p "$R_ARM2"
-git init -q --bare "$R_ARM2/origin"
+git init -q --bare "$R_ARM2/origin" && git -C "$R_ARM2/origin" symbolic-ref HEAD refs/heads/main
 git init -q "$R_ARM2/skel"
 G -C "$R_ARM2/skel" commit -q --allow-empty -m "base commit"
 git -C "$R_ARM2/skel" branch -M main
@@ -2855,7 +2908,7 @@ ok "a re-run on an already-armed PR: no call, no warning, no error"
 # whatever branch the cwd happens to be on.
 R_ARM5="$W2/repo-arm5"
 mkdir -p "$R_ARM5"
-git init -q --bare "$R_ARM5/origin"
+git init -q --bare "$R_ARM5/origin" && git -C "$R_ARM5/origin" symbolic-ref HEAD refs/heads/main
 git init -q "$R_ARM5/skel"
 G -C "$R_ARM5/skel" commit -q --allow-empty -m "base commit"
 git -C "$R_ARM5/skel" branch -M main
@@ -2894,6 +2947,9 @@ gh_arm_probe() {
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$ARMLOG"
 case "\$*" in
+  # The reviewer refuses an --issue its PR does not name (ASK-6916); the branch
+  # read names it. CI caught this as rc=1 on the ASK-5847 check.
+  *"headRefName,body"*)                        printf 'sana/ask-aaa\n\n' ;;
   "pr list"*)                                  echo $1 ;;
   "pr view $1 --json mergeStateStatus"*)       echo $2 ;;
   "pr view $1 --json headRefOid"*)             echo $3 ;;
@@ -3831,8 +3887,10 @@ $(cat "$W2/pages.txt")"
 grep -qi "receipt" "$W2/pages.txt" \
   || fail "the page does not name the receipt at all, so the operator is woken by a PR that
       silently never merges: $(cat "$W2/pages.txt")"
-grep -qi "needs a human" "$W2/pages.txt" \
-  || fail "the page reports the receipt miss without saying anyone has to act on it:
+# ASK-4012: the page names WHAT acts on it, never "needs a human" (founder, 2026-11-08,
+# "There is no someone"). Its alert ticket goes to linear-alert-triage.py.
+grep -q "linear-alert-triage.py" "$W2/pages.txt" \
+  || fail "the page reports the receipt miss without naming what acts on it:
 $(cat "$W2/pages.txt")"
 grep -q "sana/ask-905" "$W2/pages.txt" \
   || fail "the page names no branch, so the operator cannot act on it without reading the log --
@@ -4136,8 +4194,8 @@ grep -qi "head_sha" "$W2/pages.txt" \
   || fail "the page reports a receipt miss without naming WHY, so it reads identically to a
       broken worktree or a refused commit -- and the fix for those does not fix this one.
       The operator needs a re-review, not a git command: $(cat "$W2/pages.txt")"
-grep -qi "needs a human" "$W2/pages.txt" \
-  || fail "the page names the unpinned record without saying anyone has to act on it:
+grep -q "linear-alert-triage.py" "$W2/pages.txt" \
+  || fail "the page names the unpinned record without naming what acts on it:
 $(cat "$W2/pages.txt")"
 grep -qi "now carries it" "$W2/conv-nopin.out" \
   && fail "no receipt for ASK-920 was written and the log claims origin now carries one:

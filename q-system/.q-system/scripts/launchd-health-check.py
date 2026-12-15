@@ -216,6 +216,34 @@ def job_status(label):
     return classify_status(result.returncode, result.stdout)
 
 
+def load_stopped_labels():
+    """Every label deliberately stopped, by EITHER source: the pause ledgers above,
+    or launchd-intent.json declaring it disabled (ASK-4055, PR #676 round 1).
+
+    The union, not the manifest's resolution. launchd-intent-verify resolves a
+    disagreement in the manifest's favour, which is right for a writer deciding
+    what to re-arm, and wrong for a reporter: a job paused in a ledger and marked
+    enabled in the manifest would be paged as dark, with a body saying it is not
+    in the ledger. Either source stopping a job is a deliberate stop; the
+    disagreement itself is launchd-intent-verify's conflict report to raise. An
+    unreadable manifest leaves the ledgers, so this never reads wider than today.
+    """
+    stopped = load_paused_labels()
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "iv_for_stopped", Path(__file__).resolve().parent / "launchd-intent-verify.py")
+        iv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(iv)
+        texts = [t for t in (iv.read_text(q) for q in iv.LEGACY_PAUSED_FILES) if t]
+        intent, _conflicts = iv.load_intent(iv.read_text(iv.INTENT_MANIFEST), texts)
+        stopped |= {k for k, v in intent.items() if v == iv.DISABLED}
+    except Exception:  # noqa: BLE001 - an unreadable manifest leaves the ledgers
+        pass
+    return stopped
+
+
 def status_problem(label, paused):
     """The (label, kind, detail) for one job, or None when it is healthy."""
     kind, code = job_status(label)
@@ -236,7 +264,7 @@ def discover_problems():
     denylisted families; a watched prefix beats the denylist."""
     problems = []
     unwatched = {}
-    paused = load_paused_labels()
+    paused = load_stopped_labels()
     watched = load_watched_prefixes()
     ignored = load_ignored_prefixes()
     for plist in sorted(LAUNCH_AGENTS.glob("*.plist")):
@@ -281,8 +309,8 @@ def notify_channel_configured():
     cannot stop the watchdog.
 
     That destination is LINEAR, not Slack, since 2026-08-10. This paragraph used
-    to name the webhook resolution order ($KIPI_SLACK_WEBHOOK, then
-    ~/.config/kipi/slack-webhook) and it outlived the channel by four days --
+    to name the retired webhook resolution order (an env var, then
+    a state file) and it outlived the channel by four days --
     which is the same way sp-7773af84 stayed invisible. The resolution order is
     deliberately NOT restated here; it belongs to the function being borrowed.
 
@@ -619,26 +647,25 @@ def file_intent_coverage(intent, findings, coverage_tuple, dry_run):
 
     Never raises, for the same reason as the rest of this file: a watchdog that
     dies over a Linear failure stops watching launchd.
+
+    RETIRED FROM LINEAR (ASK-592, sp-3e2d479d, 2026-12-14). The rollup reopened
+    ASK-592 on every run while any job was undeclared (163 of ~160), including
+    right after a recorded triage close, and the 12-12 and 12-13 triage found no
+    one acts on it. Founder 2026-12-13: a run must not create tickets, and a ticket
+    needs a consumer and an action. The count still prints here every run; drift on
+    a DECLARED job still files and pages through run_intent_check.
     """
     try:
         rolled = intent.coverage_findings(
             findings, coverage_tuple, _fleet_health().finding_key)
-        if not rolled:
-            return
-        outcome = _fleet_health().file_findings(
-            rolled, apply=not dry_run, filer="launchd-intent-verify.py")
     except Exception as exc:  # noqa: BLE001
-        print(f"intent coverage NOT filed to Linear: {exc}", file=sys.stderr)
+        print(f"intent coverage could not be counted: {exc}", file=sys.stderr)
+        return
+    if not rolled:
         return
     declared, total = coverage_tuple
-    landed = sum(outcome.get(bucket, 0) for bucket in LANDED_BUCKETS)
-    # Says which of the two it is. "0 filed" reads as "nothing to report" unless
-    # the line also says a gap existed -- the `unfiled=` scar on
-    # linear_report_line, one detector over.
-    print(f"intent coverage {'would be' if dry_run else ''} filed: "
-          f"{total - declared} of {total} installed job(s) undeclared, "
-          f"{landed} of 1 rollup issue(s) on the board"
-          + ("" if landed else " -- THE GAP REACHED NOBODY"))
+    print(f"intent coverage: {total - declared} of {total} installed job(s) undeclared; "
+          "log only, not filed to Linear (ASK-592)")
 
 
 def run_intent_check(dry_run, broken_labels=frozenset()):
@@ -814,6 +841,33 @@ def record_pings(state, due, now, delivered):
     return True
 
 
+def publish_heartbeat_pauses(dry_run, run_cmd=None):
+    """Tell the GitHub heartbeat check which of its jobs are paused (ASK-592).
+
+    This job is the ONE writer of heartbeat.PAUSED_VAR: it already reads the pause
+    ledger and runs twice a day on the Mac. Before this, pausing linear-dor in
+    launchd-paused.txt opened a `missing` issue on GitHub 48h later (#1026), which
+    fleet-health copied into Linear (ASK-6591). Never raises: a watchdog that dies
+    over a publish stops watching launchd.
+    """
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("hb_pub", HERE / "heartbeat.py")
+        hb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hb)
+        table = hb.load_table(hb.JOBS_FILE)
+        jobs = hb.paused_jobs(table, load_paused_labels())
+        if dry_run:
+            print(f"heartbeat pauses (dry run, not published): {', '.join(jobs) or 'none'}")
+            return
+        res = hb.publish_paused(table, load_paused_labels(),
+                                **({"run": run_cmd} if run_cmd else {}))
+        print(f"heartbeat pauses: {', '.join(jobs) or 'none'}; {res}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"heartbeat pauses NOT published: {exc}", file=sys.stderr)
+
+
 def run(dry_run):
     problems = discover_problems()
 
@@ -825,6 +879,7 @@ def run(dry_run):
     # already reported as broken.
     run_intent_check(dry_run, broken_labels=frozenset(
         label for label, kind, _ in problems if kind in ("failing", "not_loaded")))
+    publish_heartbeat_pauses(dry_run)
 
     if not problems:
         if dry_run:

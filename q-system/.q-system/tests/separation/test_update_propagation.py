@@ -51,6 +51,9 @@ UPDATER_HELPERS = (
     # report and was not added here, so the divergence test below went red on
     # every PR merged against that main: the exact trap this list documents.
     "kipi-update-instance-ahead.py",
+    # ASK-5851: the one-pass shipped-blob map fleet_authored_blob reads. Same trap as
+    # the line above: absent here, the check is dead inside every fixture that passes.
+    "kipi-update-shipped-blobs.py",
     # The reach preflight (PR #396) and the unblocker its refusal names. Same
     # trap as the line directly above, caught the same way: the derivation read
     # the new invocations out of kipi-update.sh, this list did not carry them,
@@ -61,6 +64,14 @@ UPDATER_HELPERS = (
     "fleet-reach-audit.py",
     "fleet-unblock.py",
     "settings-template.json",
+    # The preservation overrides the deletion guard reads (PR #609, ASK-3821).
+    # THIRD time the trap above has caught the same thing: the file arrived on
+    # main with its feature, this list did not gain it, and the derivation
+    # below went red on every PR opened against that main -- including this one,
+    # which touches neither kipi-update.sh nor this file. Data, not a script,
+    # and that is fine: settings-template.json is here for the same reason, the
+    # fixture has to model the skeleton the updater actually runs in.
+    "kipi-update-preservation-overrides.json",
 )
 
 # The fixture writes its own registry, so the updater referencing it is not a

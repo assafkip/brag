@@ -78,6 +78,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -245,6 +246,54 @@ def is_registered(home, dst):
     return any(spelling in command
                for command in registered_hook_commands(home)
                for spelling in spellings)
+
+
+PROPOSALS_DIR = os.path.join(REPO, "q-system", ".q-system", "proposals")
+
+
+def _apply_command(prop):
+    return "bash q-system/.q-system/scripts/apply-claude-changes.sh %s --root $HOME" % prop
+
+
+def pending_proposals(dest_dir, names):
+    """Repo-relative proposals that insert into an installed hook in `names`
+    a block that hook does not carry yet AND the repo's vendored copy does.
+    The second half is the one that matters (PR #562 round 2, major): a
+    proposal whose block the repo source lacks cannot clear the drift, so
+    naming it sends him round a loop that ends at the refusing installer.
+    Read-only; an unreadable or unrelated proposal is skipped, never fatal
+    to --check."""
+    out = []
+    try:
+        files = sorted(f for f in os.listdir(PROPOSALS_DIR) if f.endswith(".json"))
+    except OSError:
+        return out
+    for f in files:
+        path = os.path.join(PROPOSALS_DIR, f)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                edits = json.load(fh).get("edits") or []
+        except (OSError, ValueError, AttributeError):
+            continue
+        for e in edits:
+            name = os.path.basename(str(e.get("file", "")))
+            if not (str(e.get("file", "")).startswith(".claude/hooks/") and name in names and e.get("insert")):
+                continue
+            try:
+                with open(os.path.join(dest_dir, name), encoding="utf-8") as fh:
+                    installed = fh.read()
+                with open(os.path.join(SOURCE_DIR, name), encoding="utf-8") as fh:
+                    source = fh.read()
+            except OSError:
+                continue
+            # PR #562 round 3 (minor): an anchor the installed hook lacks makes
+            # the apply refuse too, so naming it would be a second dead end.
+            anchored = e.get("op") not in ("insert_after", "insert_before", "replace") \
+                or str(e.get("anchor") or "") in installed
+            if e["insert"] in source and e["insert"] not in installed and anchored:
+                out.append(os.path.relpath(path, REPO))
+                break
+    return out
 
 
 def sources():
@@ -535,7 +584,7 @@ def refuse_if_weaker(name, source_text, installed_text):
                     return ("%s: the installed hook DENIES `%s` and the source "
                             "does not (%s). A hook may be repaired, never "
                             "disarmed -- and this was found by comparing against "
-                            "what is running, not against a list someone wrote."
+                            "what is running, not against a hand-typed list."
                             % (name, detail, now))
     finally:
         shutil.rmtree(probe_home, ignore_errors=True)
@@ -552,6 +601,11 @@ def install_one(name, dest_dir, dry_run, home):
 
     refusal = refuse_if_weaker(name, source_text, installed_text)
     if refusal:
+        # PR #562 round 3 (minor): the refusal is the first thing he sees, so
+        # it names the proposal that lands a founder-ruled change, if any.
+        props = pending_proposals(dest_dir, [name])
+        if props:
+            refusal += " If this is a founder-ruled change, apply it with: " + _apply_command(props[0])
         return "REFUSED " + refusal, False
 
     ok, why = parses_as_bash(src)
@@ -624,6 +678,48 @@ def install_one(name, dest_dir, dry_run, home):
             % (name, backup_note)), True
 
 
+# THE PROTECTED MANIFEST IS ROOT-OWNED, SO A PINNED INSTALL NEEDS A FOUNDER REPIN (ASK-6896).
+# rule_gate pins destructive-op-deny.sh's sha256 in gate-locked/protected-manifest.json and
+# reports TAMPER after every tool call when the file stops matching. PR 1100's reviewed
+# install did exactly that for 14 minutes, because this script wrote the file and said
+# nothing. It must not write the manifest (root-owned, and an agent that can repin can bless
+# its own tampering), so it prints the one founder command instead. The command is built
+# the same way rule_gate's repin_command() builds it, so the TAMPER message and this line
+# name the same script.
+def _manifest_pins(home):
+    try:
+        with open(os.path.join(home, ".config", "kipi", "gate-locked",
+                               "protected-manifest.json")) as fh:
+            man = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    return man if isinstance(man, dict) else {}
+
+
+def _sha256_file(path):
+    try:
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def repin_command(home, paths):
+    script = os.path.join(home, "projects", "kipi-system", "gates", "rule-gate",
+                          "repin-protected.py")
+    return "sudo python3 %s %s" % (shlex.quote(script), " ".join(shlex.quote(p) for p in paths))
+
+
+def needs_repin(home, dst, after_bytes_of):
+    """True when the manifest pins `dst` and the bytes it will hold (after_bytes_of) do
+    not match the pin. Covers a fresh install AND a rerun after an install nobody repinned."""
+    pins = _manifest_pins(home)
+    key = dst if dst in pins else os.path.realpath(dst)
+    if key not in pins:
+        return False
+    return _sha256_file(after_bytes_of) != pins[key]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", default=os.path.expanduser("~"),
@@ -668,17 +764,44 @@ def main(argv=None):
         for line in drift:
             print("  " + line)
         if drift:
-            print("\nrun: python3 %s" % os.path.relpath(__file__, REPO))
+            # PR #562 review (major): a founder-ruled lift is weaker than the
+            # installed hook, so the installer refuses it by design and the
+            # drift would be reported forever with no command that can succeed.
+            # Such a change lands through its proposal; name it. Round 3
+            # (minor): FIRST, so the first command he runs is one that works.
+            pending = pending_proposals(dest_dir, names)
+            if pending:
+                print("\napply the founder-ruled change (the installer refuses it by design):")
+            for prop in pending:
+                print("  " + _apply_command(prop))
+            print("\n%srun: python3 %s" % ("then " if pending else "", os.path.relpath(__file__, REPO)))
             return 1
         print("all %d vendored hook(s) match the installed copy" % len(names))
         return 0
 
     failed = False
+    repin = []
     for name in names:
-        line, _ = install_one(name, dest_dir, args.dry_run, args.home)
+        line, changed = install_one(name, dest_dir, args.dry_run, args.home)
         print("  " + line)
         if line.startswith("REFUSED") or "FAILED" in line:
             failed = True
+        dst = os.path.join(dest_dir, name)
+        # A dry run has not written yet, so judge the bytes it WOULD write.
+        after = os.path.join(SOURCE_DIR, name) if (args.dry_run and changed) else dst
+        if needs_repin(args.home, dst, after):
+            repin.append(dst)
+    if repin:
+        # TENSE IS PART OF THE CLAIM (PR #1102 review minor): a dry run has written nothing,
+        # so no TAMPER is firing yet and the command is a no-op until the install lands.
+        if args.dry_run:
+            print("\nprotected-manifest.json pins %s; after the real install rule_gate will "
+                  "report TAMPER after every tool call until the founder runs, AFTER installing:"
+                  % ", ".join(repin))
+        else:
+            print("\nprotected-manifest.json pins %s; rule_gate reports TAMPER after every tool "
+                  "call until the founder runs:" % ", ".join(repin))
+        print(repin_command(args.home, repin))
     return 1 if failed else 0
 
 

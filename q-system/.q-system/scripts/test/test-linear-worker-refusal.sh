@@ -34,6 +34,12 @@
 # "The worker said it labelled it" is the claim under test; what Linear was
 # actually asked to do is the answer.
 set -uo pipefail
+# NOT A BILLING TEST (ASK-4311). This suite stubs `claude` on PATH and tests its
+# own subject, so its runs take the plan path: KIPI_FLEET_API_KEYS=0 makes the
+# worker, the reviewer and the dispatcher call `env -u ANTHROPIC_API_KEY claude`
+# exactly as before the fleet door. The door has its own suites
+# (test_fleet_api_credit.py, test-dispatch-api-key-gate.sh, test-worker-usage-brake.sh).
+export KIPI_FLEET_API_KEYS=0
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_SCRIPTS="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -203,7 +209,7 @@ SH
 new_skel() {  # new_skel <parent-dir>  -> echoes the skeleton path
   local parent="$1" skel="$1/kipi-system"
   mkdir -p "$parent"
-  git init --quiet --bare "$parent/origin.git"
+  git init --quiet --bare "$parent/origin.git" && git -C "$parent/origin.git" symbolic-ref HEAD refs/heads/main
   git init --quiet "$skel"
   git -C "$skel" config user.email t@t; git -C "$skel" config user.name t
   : > "$skel/seed"; git -C "$skel" add seed; git -C "$skel" commit --quiet -m seed

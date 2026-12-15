@@ -79,7 +79,7 @@
 #
 # Leading whitespace is tolerated (up to 3) because the CLI pads some of these;
 # an indented quote inside agent prose does not reach that far left.
-ENV_MARKERS="(you've |you have )?hit your (weekly|usage|session|[0-9]+-hour) limit|usage limit reached|credit balance is too low|invalid api key|authentication_error|please run /login|api error: 529 overloaded(\. this is a server-side issue, usually temporary[[:space:]]*(—|–|-{1,2})[[:space:]]*try again in a moment\. if it persists, check https://status\.claude\.com\.?)?"
+ENV_MARKERS="(you've |you have )?hit your (weekly|usage|session|[0-9]{1,3}-hour) limit|usage limit reached|credit balance is too low|invalid api key|authentication_error|please run /login|api error: 529 overloaded(\. this is a server-side issue, usually temporary[[:space:]]*(—|–|-{1,2})[[:space:]]*try again in a moment\. if it persists, check https://status\.claude\.com\.?)?"
 # The 529 line, added 2026-09-23 (ASK-2009) from the real worker log: on
 # 2026-08-18 three runs printed ONE line that begins
 #   API Error: 529 Overloaded. This is a server-side issue, usually temporary
@@ -108,7 +108,10 @@ ENV_MARKERS="(you've |you have )?hit your (weekly|usage|session|[0-9]+-hour) lim
 # And the CLI's untrusted-workspace preamble (PR #421 round 16, minor): 22 times
 # in the worker log, e.g. ASK-757's window in limit-charges-2026-09-23.json. It
 # is the CLI's own sentence, anchored from its first word, never an agent's.
-ENV_NOISE_RE='^[[:space:]]{0,3}((SessionEnd|SessionStart|Stop|SubagentStop|PreCompact|Notification|UserPromptSubmit|PreToolUse|PostToolUse) hook \[.*\] failed: Hook cancelled|Ignoring [0-9]+ permissions\.allow entries from [^:]+: this workspace has not been trusted\. .*)[[:space:]]*$'
+# The critical-ticket plan notice (fleet_api_key.cmd_exec) is the helper's own line, exact
+# shape only: it lands in a review's 2>&1 capture before the model speaks, and one extra line
+# turned a logged-out plan into "an unusable review" (PR #875 round 2).
+ENV_NOISE_RE='^[[:space:]]{0,3}((SessionEnd|SessionStart|Stop|SubagentStop|PreCompact|Notification|UserPromptSubmit|PreToolUse|PostToolUse) hook \[.*\] failed: Hook cancelled|Ignoring [0-9]+ permissions\.allow entries from [^:]+: this workspace has not been trusted\. .*|fleet_api_key: critical ticket [A-Z]+-[0-9]+ -- this run bills the PLAN, not the API credit \(founder 2026-11-24\))[[:space:]]*$'
 
 # AND THE SEPARATOR MUST LEAD SOMEWHERE THE MACHINE GOES. Allowing a separator
 # plus ANYTHING was the third attempt and it was wrong for the same reason as the
@@ -161,6 +164,27 @@ environmental_reason() {  # environmental_reason <runner-output> -> one line, <=
   printf '%s' "${1:-}" \
     | grep -iE "$ENV_LINE_RE" \
     | head -1 | tr -d '\n' | cut -c1-120
+}
+
+# THE MARKER ALONE, NEVER ITS TAIL (ASK-3980). For output a model could have
+# written: a SUCCESSFUL `claude -p` exit, whose bytes an issue body can steer
+# through the prompt. The tail after a marker is matched word-led on purpose
+# (`resets .*`, see ENV_TAIL_BODY), so it is free text; the marker is the closed
+# vocabulary in ENV_MARKERS. Every consumer that files a reason onto a ticket,
+# a page or a PR files this one; the whole line goes to that consumer's own log:
+#   linear-dor-drafter.py   rc 0 only; a failed exit keeps the CLI line (ASK-3980)
+#   linear-worker.sh        both exits: a timeout kill is non-zero too (ASK-3981)
+#   open-loops-heartbeat.sh failed exits, the only ones it reads (ASK-3981)
+#   linear-worker.sh Codex  codex_env_marker on the page and the ticket note; the
+#                           whole line goes to the worker log (ASK-3988)
+#   pr-review-agent.sh      prints to its own stderr only, never to a ticket, so
+#                           it keeps the whole line. The `-hour` alternative is bounded to 1 to 3 digits
+# (the real shape is "5-hour"): unbounded, it let a model answer put a long digit
+# run into the marker that reaches Linear (PR #640 round 2).
+environmental_marker() {  # environmental_marker <runner-output> -> the marker only
+  printf '%s' "${1:-}" \
+    | grep -iE "$ENV_LINE_RE" \
+    | head -1 | grep -oiE "$ENV_MARKERS" | head -1 | tr -d '\n' | cut -c1-120
 }
 
 # ---------------------------------------------------------------------------
@@ -219,6 +243,18 @@ codex_outage_reason() {  # codex_outage_reason <codex-output> <rc> -> the line; 
     }'
 }
 
+# THE MARKER ALONE, FOR CODEX TOO (ASK-3988, sp-762d494b). codex_outage_reason
+# prints Codex's own last ERROR line, and the text after the marker on that line
+# is whatever the run printed there (a token, a path). What reaches a page or a
+# ticket is the closed vocabulary only, as environmental_marker does for the
+# first runner.
+codex_outage_marker() {  # codex_outage_marker <codex-output> <rc> -> the marker only; 0 when the MACHINE refused
+  local line
+  line="$(codex_outage_reason "${1:-}" "${2:-0}")" || return 1
+  printf '%s' "$line" | grep -oiE "$CODEX_OUTAGE_MARKERS" | head -1 | tr -d '\n' | cut -c1-120
+  return 0
+}
+
 # THE ONE DECISION the Codex branch calls, so a replay of the fixture and the
 # worker cannot disagree. A runner that prints a bare limit line (the shape
 # the other runner uses) still reads as an outage through the first half.
@@ -228,6 +264,15 @@ codex_env_reason() {  # codex_env_reason <codex-output> <rc> -> the line; 0 when
     return 0
   fi
   codex_outage_reason "${1:-}" "${2:-0}"
+}
+
+# The same decision, answered with the marker only: what the Codex branch files.
+codex_env_marker() {  # codex_env_marker <codex-output> <rc> -> the marker only; 0 when the MACHINE refused
+  if is_environmental "${1:-}"; then
+    environmental_marker "${1:-}"
+    return 0
+  fi
+  codex_outage_marker "${1:-}" "${2:-0}"
 }
 
 # ---------------------------------------------------------------------------
@@ -260,6 +305,15 @@ codex_env_reason() {  # codex_env_reason <codex-output> <rc> -> the line; 0 when
 # and two workers hitting the same outage inside it both read "unclaimed" and both
 # page -- the defect, reproduced rather than fixed. Eight racing subshells in
 # test-worker-env-halt.sh pin that exactly one wins.
+# EXCEPT WHERE mkdir IS NOT THAT SYSCALL (ASK-3968). On Ubuntu 26.04 the mkdir
+# binary is uutils coreutils: it checks for the path, then calls mkdir(2), and an
+# EEXIST that arrives INSIDE that check-then-create window is reported as success.
+# A path that already existed at the check is still refused (measured: 23 to 34
+# bad trials of 300, not 300 of 300). So two racers that both pass the check can
+# both exit 0. Nothing here may rely on which case occurs: the race is settled by
+# the holder below, which bash creates with O_EXCL, and the takeover runs from
+# either side (test-worker-env-halt.sh H2 and H4 make the window permanent, the
+# worst case).
 #
 # NO STATE DIR MEANS PAGE. A caller that passes nothing gets a claim, because the
 # failure direction here matters: a missing page for a real outage is silence a
@@ -295,14 +349,8 @@ _env_claim_older_than() {  # _env_claim_older_than <claim-dir> <max-age-seconds>
   fi
 }
 
-env_alert_claim() {  # env_alert_claim <state-dir> [max-age-seconds] -> 0 when THIS process may page
-  local state="${1:-}" max_age="${2:-}" claim dead
-  [ -n "$state" ] || return 0
-  mkdir -p "$state" 2>/dev/null || return 0
-  claim="$state/$ENV_ALERT_CLAIM_NAME"
-  if ! mkdir "$claim" 2>/dev/null; then
-    [ -n "$max_age" ] || return 1
-    _env_claim_older_than "$claim" "$max_age" || return 1
+_env_claim_takeover() {  # _env_claim_takeover <claim-dir> <max-age-seconds> -> 0 when THIS run made a fresh claim
+  local claim="$1" max_age="$2" dead
     # A name nothing holds (PR #421 round 11, nit): mv onto an EXISTING
     # directory moves the claim inside it, the cleanup below misses, and the
     # litter stays. mktemp -u picks a free name on BSD and GNU alike.
@@ -325,15 +373,52 @@ env_alert_claim() {  # env_alert_claim <state-dir> [max-age-seconds] -> 0 when T
     rm -f "$dead/holder" 2>/dev/null || true
     rmdir "$dead" 2>/dev/null || true
     mkdir "$claim" 2>/dev/null || return 1
+}
+
+_env_claim_write_holder() {  # _env_claim_write_holder <claim-dir> -> 0 when THIS run created the holder
+  { ( set -C; printf 'pid=%s claimed_at=%s epoch=%s\n' "$$" \
+      "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" "$(date +%s)" > "$1/holder" ); } 2>/dev/null
+}
+
+env_alert_claim() {  # env_alert_claim <state-dir> [max-age-seconds] -> 0 when THIS process may page
+  local state="${1:-}" max_age="${2:-}" claim
+  [ -n "$state" ] || return 0
+  mkdir -p "$state" 2>/dev/null || return 0
+  claim="$state/$ENV_ALERT_CLAIM_NAME"
+  if ! mkdir "$claim" 2>/dev/null; then
+    [ -n "$max_age" ] || return 1
+    _env_claim_older_than "$claim" "$max_age" || return 1
+    _env_claim_takeover "$claim" "$max_age" || return 1
   fi
   # For the human reading $STATE_DIR later. The directory's existence is still
   # the protocol; only a caller that passed a max age reads the epoch back
   # (env_alert_claim above, env_alert_held below).
+  # THE HOLDER IS ALSO THE TIE-BREAK (ASK-3968). It was a clobbering `>`, so
+  # when uutils mkdir told two racers they had both made the claim, both wrote
+  # a holder and both paged: H in test-worker-env-halt.sh went red on 7 of
+  # about 74 validate runs on Ubuntu 26.04 (2026-11-01 to 11-08), and a copy of
+  # H on that runner let 2 to 8 of the 8 racers win in 23 to 34 of 300 trials.
+  # `set -C` makes the redirect an open(O_EXCL) done by bash
+  # itself, so exactly one racer creates the holder, with no utility between
+  # the claim and the kernel (the page_lock cure in kipi-dispatch.sh, ASK-3797).
+  # A run that finds a holder already there LOST and stays quiet. A write that
+  # failed with no holder left behind still pages: a missing page is the worse
+  # failure, and the mtime fallback covers the lost epoch.
   # Braced so a failed redirect stays quiet too: if a racing takeover moved the
   # directory in this instant, the shell reports the open failure before a
-  # trailing 2>/dev/null would apply. The mtime fallback covers the lost epoch.
-  { printf 'pid=%s claimed_at=%s epoch=%s\n' "$$" "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)" "$(date +%s)" \
-    > "$claim/holder"; } 2>/dev/null || true
+  # trailing 2>/dev/null would apply.
+  _env_claim_write_holder "$claim" && return 0
+  # The write failed. Nothing standing means page (the fail-open rule above).
+  [ -e "$claim/holder" ] || return 0
+  # A holder stands, so this run lost -- UNLESS that holder is an expired claim a
+  # mkdir which says yes over an existing directory let it reach (PR #633 round 1,
+  # major). The takeover above hangs off mkdir's exit code, so under that mkdir it
+  # never ran, and an expired claim would keep the next outage silent for good. The
+  # same takeover runs here; a fresh holder (younger than max_age) still means lost.
+  [ -n "$max_age" ] && _env_claim_older_than "$claim" "$max_age" || return 1
+  _env_claim_takeover "$claim" "$max_age" || return 1
+  _env_claim_write_holder "$claim" && return 0
+  [ -e "$claim/holder" ] && return 1
   return 0
 }
 
