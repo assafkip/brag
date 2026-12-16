@@ -151,6 +151,28 @@ def outcome(target: dict, state: str, detail: str) -> str:
     # (PR #1192 review minor 2). `paged` holds every state already delivered; only ok
     # clears it, so a condition that comes back after a real recovery pages again.
     paged = [] if state == "ok" else list(prev.get("paged", []))
+    # The text each delivered page carried, kept so the recovery below can name the
+    # SAME alert (ASK-2551). Re-deriving it from a later `detail` would give a
+    # different message and the ticket the page opened would stay open.
+    paged_msgs = {} if state == "ok" else dict(prev.get("paged_msgs", {}))
+    if state == "ok" and prev.get("paged"):
+        # A real recovery after pages: close every ticket those pages opened. Only
+        # a delivered page is in `paged`, so a state that never paged has nothing
+        # to close, and slack-notify --recovered never opens a ticket.
+        for pstate in prev["paged"]:
+            pmsg = prev.get("paged_msgs", {}).get(pstate)
+            if not pmsg:
+                continue
+            try:
+                rc = subprocess.run(
+                    ["bash", NOTIFY, "--recovered", pmsg,
+                     f"checkout-follow {name} is ok again: {detail}"],
+                    capture_output=True, timeout=120).returncode
+            except (OSError, subprocess.TimeoutExpired):
+                rc = 1
+            if rc != 0:
+                log(f"{name}: recovery report failed (rc {rc}); state kept at {prev.get('state')} so the next tick reports again")
+                return prev.get("state", "ok")
     if (state not in ("ok", "busy") and state not in paged
             and target.get("page", True)):
         msg = f"checkout-follow {state} for {name} ({target['path']}): {detail}"
@@ -162,10 +184,11 @@ def outcome(target: dict, state: str, detail: str) -> str:
             log(f"{name}: page failed (rc {rc}); state kept at {prev.get('state')} so the next tick pages again")
             return prev.get("state", "ok")
         paged.append(state)
+        paged_msgs[state] = msg
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     tmp = _state_file(name).with_suffix(".tmp")
     tmp.write_text(json.dumps({"state": state, "since": since, "detail": detail, "at": now_iso(),
-                               "paged": paged}))
+                               "paged": paged, "paged_msgs": paged_msgs}))
     os.replace(tmp, _state_file(name))
     return state
 
@@ -228,20 +251,32 @@ def busy_labels(target: dict) -> list[str]:
     return sorted(val if isinstance(val, (list, dict)) else [])
 
 
+# Two markers, one reader. kipi-update.run is held while ONE instance is applied; the
+# skeleton marker is held for the WHOLE run, gates included (ASK-7106). Measured
+# 2026-12-16 00:51Z: the leak gate raised ContainmentScopeBlocked ("repository index
+# changed during containment validation") because this job fast-forwarded the skeleton
+# in the same second, and the instance marker is not written until after the gates.
+RUN_MARKER_NAMES = ("kipi-update.run", "kipi-update.skeleton.run")
+
+
 def marker_live(path: str) -> bool:
-    """kipi-update.sh's run marker: pid alive and stamp inside the bound. The marker, not
+    """kipi-update.sh's run markers: pid alive and stamp inside the bound. The marker, not
     pgrep: `pgrep -f kipi-update.sh` matched an agent's commit message and paged a false
-    busy (ASK-7057)."""
+    busy (ASK-7057). A marker from a dead pid or past the bound is a crashed run's
+    leftover and is ignored."""
     r = git(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    marker = Path(r.stdout.strip()) / "kipi-update.run"
-    try:
-        pid, stamp = marker.read_text().split()[:2]
-        started = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
-        os.kill(int(pid), 0)
-    except (OSError, ValueError):
-        return False
-    age = (datetime.now(timezone.utc) - started).total_seconds()
-    return 0 <= age <= MARKER_MAX_AGE_S
+    for name in RUN_MARKER_NAMES:
+        marker = Path(r.stdout.strip()) / name
+        try:
+            pid, stamp = marker.read_text().split()[:2]
+            started = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            os.kill(int(pid), 0)
+        except (OSError, ValueError):
+            continue
+        age = (datetime.now(timezone.utc) - started).total_seconds()
+        if 0 <= age <= MARKER_MAX_AGE_S:
+            return True
+    return False
 
 
 def unexpected_dirt(path: str, allow: list[str]) -> list[str]:
@@ -529,7 +564,32 @@ def main(argv=None) -> int:
             s = outcome(t, "error", f"{type(e).__name__}: {e}")
         tally[s] = tally.get(s, 0) + 1
     log("tick: " + ", ".join(f"{k} {v}" for k, v in sorted(tally.items())))
+    # Opt-in from the policy file, never from a default: a test's fixture policy has
+    # no key, so no test of this job can reach the real `claude plugin` install.
+    if not a.only and policy.get("plugin_follow") is True:
+        plugin_follow()
     return 0
+
+
+PLUGIN_FOLLOW = os.environ.get("KIPI_PLUGIN_FOLLOW", str(HERE / "plugin-follow.py"))
+PLUGIN_FOLLOW_S = int(os.environ.get("KIPI_PLUGIN_FOLLOW_S", "900"))
+
+
+def plugin_follow() -> None:
+    """ASK-7106: after the checkouts move, bring the installed kipi plugins up to main.
+    A subprocess with its own deadline, so a hung `claude plugin` never stops the next
+    tick's checkout moves. Logged here, never fatal: the job's exit code is the moves'."""
+    if PLUGIN_FOLLOW in ("", "0") or not os.path.isfile(PLUGIN_FOLLOW):
+        return
+    try:
+        r = subprocess.run([sys.executable, PLUGIN_FOLLOW], capture_output=True, text=True,
+                           timeout=PLUGIN_FOLLOW_S, env=_env())
+        for line in (r.stdout + r.stderr).strip().splitlines():
+            print(line, flush=True)
+        if r.returncode != 0:
+            log(f"plugin-follow exited {r.returncode}")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"plugin-follow did not finish: {type(e).__name__}")
 
 
 if __name__ == "__main__":

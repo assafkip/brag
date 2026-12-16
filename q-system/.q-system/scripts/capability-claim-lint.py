@@ -463,7 +463,6 @@ def enforcement_findings(body: str, h: Holders) -> tuple[list[tuple[int, str, st
     return out, broad, untagged
 
 
-DIRECTIVE_RE = re.compile(r"\b(?:must|never|always|before\s+you)\b", re.IGNORECASE)
 
 
 # THE EXISTING CORPUS IS DEBT, NOT A TARGET (review round 1 on PR #884). Measured
@@ -485,19 +484,35 @@ def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "ignore")).hexdigest()
 
 
-def memory_baseline(exclude: str | None = None) -> dict:
+def agent_memory_baseline_path() -> Path:
+    env = os.environ.get("KIPI_AGENT_MEMORY_CLAIM_BASELINE")
+    if env:
+        return Path(env)
+    return Path.home() / ".config/kipi/agent-memory-claim-baseline.json"
+
+
+def is_agent_memory(path: str | None) -> bool:
+    return bool(path) and "/.claude/agent-memory/" in str(path).replace("\\", "/")
+
+
+def memory_baseline(exclude: str | None = None, agent: bool = False) -> dict:
     """{realpath: sha256} of every auto-memory note at first use. The one writer:
     created with O_EXCL, so two hooks racing on the first write cannot both
     write it, and an existing baseline is never rewritten. `exclude` is the note
     being written right now: it is judged, never grandfathered by its own write."""
-    bp = memory_baseline_path()
+    # ASK-6247 follow-on (sp-8e2df48e): agent-memory (~/.claude/agent-memory/*/) is a
+    # SECOND baseline file, not more entries in the first. The projects baseline was
+    # written once and is never rewritten, so it cannot learn 475 notes it never saw;
+    # a shared file would either refuse every old agent note or need a rewrite.
+    bp = agent_memory_baseline_path() if agent else memory_baseline_path()
     try:
         return json.loads(bp.read_text(encoding="utf-8")).get("notes", {})
     except (OSError, ValueError):
         pass
     notes = {}
     skip = os.path.realpath(exclude) if exclude else None
-    for f in glob.glob(str(Path.home() / ".claude/projects/*/memory/*.md")):
+    pattern = ".claude/agent-memory/*/*.md" if agent else ".claude/projects/*/memory/*.md"
+    for f in glob.glob(str(Path.home() / pattern)):
         if f.endswith("/MEMORY.md") or os.path.realpath(f) == skip:
             continue
         try:
@@ -522,25 +537,128 @@ def memory_baseline(exclude: str | None = None) -> dict:
     return notes
 
 
-def memory_note_verdict(text: str, root: Path, path: str | None = None) -> str | None:
-    """None when a memory note passes; the refusal reason otherwise (RCA 696,
-    consulting rca-enforce-in-code-ends-as-prose action 2). A note that says
-    must/never/always/before-you is a rule, and a rule held by nothing is the
-    prose this ticket exists to stop. A note unchanged since the baseline passes."""
-    m = DIRECTIVE_RE.search(text)
+# ASK-6247 (founder 2026-12-15: "Memory notes are useless. They should be enforced
+# in code."). The pass above let a standing rule through with `kind: observation`,
+# a tag that proves nothing, and two feedback notes stating standing rules went
+# through exactly that way. For a note that STATES A RULE the only pass is a
+# held_by that is real code, wired, and points back at the note. `ticket+expires`
+# no longer passes either: an interim is how a rule stays prose. `kind: observation`
+# stays valid for a note that states no rule (a measurement).
+NOTE_RULE_RE = re.compile(r"\b(?:must|never|always|do\s+not|before\s+you)\b", re.IGNORECASE)
+RULE_ID_RE = re.compile(r"RULE-\d{4}-\d{2}-\d{2}-[A-Za-z0-9]+")
+FEEDBACK_TYPE_RE = re.compile(r"^\s*type:\s*feedback\b", re.MULTILINE)
+
+
+def _front(text: str) -> str:
+    m = re.match(r"\A---\n(.*?)\n---", text, re.DOTALL)
+    return m.group(1) if m else ""
+
+
+def note_states_rule(text: str) -> bool:
+    """A feedback note is a rule by type; any other note is one when its words say so."""
+    return bool(FEEDBACK_TYPE_RE.search(_front(text)) or NOTE_RULE_RE.search(text))
+
+
+def _note_names(text: str, path: str | None) -> list[str]:
+    names = [m.group(1).strip() for m in re.finditer(
+        r"^name:\s*(.+?)\s*$", _front(text), re.MULTILINE)]
+    if path:
+        names.append(Path(path).stem)
+    names += RULE_ID_RE.findall(text)
+    return [n.strip("'\"") for n in names if len(n.strip("'\"")) >= 4]
+
+
+def rule_note_verdict(text: str, h: "Holders", path: str | None = None) -> str | None:
+    """None when a rule note is held by wired executable code that names it."""
+    m = HELD_RE.search(text)
     if not m:
+        return ("the note states a rule and carries no `held_by: <wired script, hook "
+                "or test>` (`kind: observation` and `ticket+expires` do not pass for a rule)")
+    ok, why = h.holder_ok(m.group(1))
+    if not ok:
+        return why
+    held = h.resolve(m.group(1))
+    if held is None or not (held.suffix in EXEC_EXT or os.access(held, os.X_OK)):
+        return f"held_by `{m.group(1)}` is not executable code"
+    try:
+        src = held.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return f"held_by `{m.group(1)}` cannot be read"
+    names = _note_names(text, path)
+    if not any(n in src for n in names):
+        return (f"held_by `{m.group(1)}` never mentions this note ({', '.join(names[:3]) or 'no name'}) "
+                "or its rule id, so nothing links the code back to the rule")
+    return None
+
+
+def memory_note_verdict(text: str, root: Path, path: str | None = None) -> str | None:
+    """None when a memory note passes; the refusal reason otherwise. A note that
+    states a rule must be held by code (see ASK-6247 above). A note unchanged
+    since the baseline passes."""
+    if not note_states_rule(text):
         return None
     if path is not None:
-        if memory_baseline(exclude=path).get(os.path.realpath(path)) == _sha(text):
+        base = memory_baseline(exclude=path, agent=is_agent_memory(path))
+        if base.get(os.path.realpath(path)) == _sha(text):
             return None
-    verdict, why = tag_verdict(text, Holders(root, user_settings=True))
-    if verdict in ("held", "ticketed", "observation"):
-        return None
-    if verdict == "broken":
-        return why
-    return (f"the note says '{m.group(0)}' and carries no `held_by: <wired script or "
-            "test>`, no `ticket: ASK-n` plus `expires: YYYY-MM-DD`, and no "
-            "`kind: observation`")
+    why = rule_note_verdict(text, Holders(root, user_settings=True), path)
+    return None if why is None else why
+
+
+def triage_drops() -> dict:
+    """{realpath: sha256} of notes memory_triage.py classed HISTORY or SUPERSEDED.
+    Any error reads as empty, so a lost sidecar puts every note back in the count."""
+    p = Path(os.environ.get("KIPI_MEMORY_TRIAGE")
+             or Path.home() / ".local/state/kipi/memory-triage.json")
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        return {r["note"]: r["sha256"] for r in d.get("notes", [])
+                if isinstance(r, dict) and r.get("class") in ("HISTORY", "SUPERSEDED")
+                and r.get("note") and r.get("sha256")}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def run_memory_sweep(argv: list[str]) -> int:
+    """Read-only backlog: every memory note that states a rule with no wired
+    held_by. Prints counts and names; edits nothing; exits 0 (it is a report)."""
+    root = Path(argv[argv.index("--root") + 1]) if "--root" in argv else Path(
+        os.environ.get("CLAUDE_PROJECT_DIR") or Path.cwd())
+    pats = [argv[i + 1] for i, a in enumerate(argv) if a == "--glob"] or [
+        str(Path.home() / ".claude/projects/*/memory/*.md"),
+        str(Path.home() / ".claude/agent-memory/*/*.md")]
+    h = Holders(root, user_settings=True)
+    files = sorted({f for p in pats for f in glob.glob(p) if Path(f).name != "MEMORY.md"})
+    drops = triage_drops()
+    rules, bad, triaged_out = 0, [], 0
+    for f in files:
+        try:
+            text = Path(f).read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if not note_states_rule(text):
+            continue
+        # ASK-6627: memory_triage.py, the one writer of the sidecar, marks a note
+        # HISTORY or SUPERSEDED. Bound to the sha the triage saw, so an edit to
+        # the note puts it back in the count until the next triage judges it.
+        if drops.get(os.path.realpath(f)) == _sha(text):
+            triaged_out += 1
+            continue
+        rules += 1
+        why = rule_note_verdict(text, h, f)
+        if why:
+            bad.append((f, why))
+    if "--json" in argv:
+        print(json.dumps({"notes": len(files), "state_a_rule": rules,
+                          "triaged_out": triaged_out,
+                          "unheld": [{"note": f, "why": w} for f, w in bad]}))
+        return 0
+    print(f"memory sweep: {len(files)} notes, {rules} state a rule, "
+          f"{rules - len(bad)} held by wired code, {len(bad)} unheld, "
+          f"{triaged_out} not counted (triaged history or superseded)")
+    for f, w in bad:
+        print(f"  {Path(f).parent.parent.name if 'agent-memory' not in f else Path(f).parent.name}/{Path(f).name}: {w[:90]}")
+    return 0
 
 
 def rule_files(root: Path) -> list[Path]:
@@ -742,6 +860,8 @@ def main(argv: list[str]) -> int:
             rr = argv[argv.index("--record-re") + 1]
         root = Path(argv[argv.index("--root") + 1]) if "--root" in argv else None
         return run_census(Path(argv[1]), rr, root, "--json" in argv)
+    if argv and argv[0] == "--memory-sweep":
+        return run_memory_sweep(argv[1:])
     if argv and argv[0] == "--hook-census":
         return run_hook_census(argv[1:])
     if argv and argv[0] == "--scan":

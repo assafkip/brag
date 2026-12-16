@@ -2349,14 +2349,29 @@ chmod +x "$Q3/bin/codex"
 # BEFORE codex was asked, and the cap's own ticket was the "second page" this
 # case counted. It passed without ever reaching the recovery path. The cap no
 # longer pages (cap-ladder.py reads its marker), which is what exposed it.
-export KIPI_REVIEW_MAX_ROUNDS=99
+# The env var is gone (ASK-6627). The lift is the ladder's own raise token, written with the real
+# helper under the fixture HOME, for the slug the earlier rounds recorded.
+_q3dir="$Q3/home/.config/kipi/pr-reviews/codex"
+_q3key="$(ls "$_q3dir" | sed -n 's/^\(.*\)__pr-901-.*\.md$/\1/p' | head -1)"
+_q3slug="$(printf '%s' "$_q3key" | sed 's#_#/#')"
+[ -n "$_q3key" ] || fail "no review file for PR 901 under $_q3dir; the raise has no slug to name"
+python3 "$ROOT/q-system/.q-system/scripts/review-rounds.py" raise --dir "$_q3dir" --slug "$_q3slug" --pr 901 \
+  --at q3 --ladder-log "$Q3/home/.local/state/kipi/cap-ladder/raises.jsonl" >/dev/null
 run_engine_reviewer "$Q3" --post --engine codex
 [ "$(pages_in "$Q3")" = "2" ] \
   || fail "codex recovered and the founder was never told independence was restored (pages:
       $(pages_in "$Q3"), want 2). Without it the operator cannot tell a live second opinion from
       an Opus stand-in. Pages were:
 $(sed 's/^/        /' "$Q3/pages.txt")"
+# One raise lifts ONE round, so the healthy second run needs its own token, and must prove it
+# reached codex: a run refused at the cap re-pages nothing, which made this check unable to fail
+# (PR #1225 round 2, minor).
+_before_calls="$(wc -l < "$Q3/codex-calls.log" | tr -d ' ')"
+python3 "$ROOT/q-system/.q-system/scripts/review-rounds.py" raise --dir "$_q3dir" --slug "$_q3slug" --pr 901 \
+  --at q3b --ladder-log "$Q3/home/.local/state/kipi/cap-ladder/raises.jsonl" >/dev/null
 run_engine_reviewer "$Q3" --post --engine codex
+[ "$(wc -l < "$Q3/codex-calls.log" | tr -d ' ')" -gt "$_before_calls" ] \
+  || fail "the healthy second run never reached codex, so the no-re-page check below is vacuous"
 [ "$(pages_in "$Q3")" = "2" ] \
   || fail "a healthy run re-paged recovery: $(cat "$Q3/pages.txt")"
 ok "recovery pages once on the way out of degraded mode, then goes quiet"
@@ -2431,6 +2446,8 @@ printf '%s' "$CALL_DEFAULT" | grep -q 'state=success' \
 printf '%s' "$CALL_DEFAULT" | grep -qi 'degraded' \
   && fail "the default engine's status is marked degraded even though claude answered: $CALL_DEFAULT"
 ok "the default engine is claude and still posts $STATUS_CONTEXT=success (branch protection intact)"
+# RULE-2026-11-11-C, memory note `codex-out-of-credits-since-2026-09-16` (ASK-7149): a codex
+# outage never blocks a review; claude is the default engine that posts the gate status.
 
 # --- Q7U. an UNUSABLE answer from the PRIMARY engine never greens the gate -----
 # THE DEFECT THIS CASE WAS WRITTEN FROM (review of PR #319, reproduced before the

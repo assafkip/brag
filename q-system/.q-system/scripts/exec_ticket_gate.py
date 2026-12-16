@@ -273,7 +273,8 @@ def route(caller: str, text: str, path=None):
     # to whichever is listed first: that was the stopped spillover row.
     row = (hit or [r for r in rows if r.get("default_for_path")] or rows)[0]
     out = {"producer": row.get("id"), "consumer": row.get("consumer"), "action": row.get("action"),
-           "why": row.get("why", ""), "declare": row.get("declare")}
+           "why": row.get("why", ""), "declare": row.get("declare"),
+           "admission": row.get("admission")}
     for rt in row.get("routes") or []:
         if re.search(route_regex(rt, reg), text or "", re.I | re.M):
             out.update(consumer=rt.get("consumer"), action=rt.get("action"),
@@ -282,13 +283,74 @@ def route(caller: str, text: str, path=None):
     return out
 
 
+# ---------------------------------------------------------------------------
+# Per-MESSAGE admission: is this a failure, or only a report? (ASK-2551)
+#
+# Founder, 2026-12-15: "Are you still opening tickets that report fails and are
+# not actionable?" Measured yes: 34 tickets in 24h, among them ASK-7098 "8
+# project update(s) posted. Everything on track." and ASK-7091 "Mac ok (was
+# warn)". The consumer check above passed them all, because it judges the
+# producer's ROW: alert-to-linear's row names a consumer and an action, and
+# _with_declaration writes them onto whatever the message says.
+#
+# WHY THIS SHAPE. A structured field first: a `Status:` line (ok, info,
+# recovered, advisory, success refuse; failure, degraded, blocked admit). Most
+# producers send free text through 40+ shell sites, so a text fallback is still
+# needed, and it is deliberately NARROW. A "must name a failure" word list was
+# measured on 1,237 machine-filed tickets (2026-11-15 to 2026-12-15) and refused
+# 740, most of them real spillover findings: dropping a real failure is worse
+# than filing a thin one. The non-failure shapes below refused 16 of 1,237 on
+# the full body, one of them real (ASK-6884, "resumes when" in agent prose), so
+# they judge the TITLE only: 0 real tickets refused on the same corpus. The
+# shapes live in ticket-producers.json (`admission.non_failure`), each with the
+# ticket it came from, and run only on rows that declare `admission: report`.
+# ---------------------------------------------------------------------------
+
+_STATUS = re.compile(r"^\s*[-*]?\s*\**status\**\s*:\s*\**\s*([A-Za-z-]+)", re.I | re.M)
+
+
+def admission_problems(title: str, description: str, row: dict | None, path=None) -> list:
+    """[] when the message is a failure or work; else why it is only a report."""
+    m = _STATUS.search(description or "")
+    try:
+        adm = _registry(path).get("admission") or {}
+    except (OSError, ValueError):
+        adm = {}
+    if m:
+        s = m.group(1).lower()
+        if s in (adm.get("status_admit") or ()):
+            return []
+        if s in (adm.get("status_refuse") or ()):
+            return [f"not a failure: the ticket declares Status: {s}, a report with nothing to fix"]
+    # A machine report reaching the hand-filed door (/linear-drain re-filing a
+    # queued alert through mcp__linear__save_issue) is still a report. Only
+    # there: a registered `work` row (spillover carries a machine marker) keeps
+    # its own kind (PR #1201 round 1, minor 2).
+    kind = (row or {}).get("admission")
+    hand_door = not row or row.get("declare") == "per-ticket"
+    if kind != "report" and not (hand_door and is_machine_report(title, description)):
+        return []
+    for shape in adm.get("non_failure") or []:
+        hit = re.search(shape["match"], title or "", re.I)
+        if hit:
+            return [f"not a failure ({shape['id']}): {hit.group(0)!r} is a report, not something "
+                    f"to fix; {shape['why']}"]
+    return []
+
+
 def consumer_verdict(title: str, description: str, caller: str, path=None) -> dict:
     """{ok, consumer, action, reasons, producer, declared}. A per-ticket
     declaration wins over the row's; a row that says declare: per-ticket (the
-    hand-filed door) has no default, so the filer must write both lines."""
+    hand-filed door) has no default, so the filer must write both lines.
+    The message itself is judged too (admission_problems): a row with a
+    consumer and an action does not make an on-track report a ticket."""
     text = f"{title or ''}\n{description or ''}"
     r = route(caller, text, path)
     c, a = declared(description)
+    adm = admission_problems(title, description, r, path)
+    if adm:
+        return {"ok": False, "consumer": None, "action": None, "reasons": adm,
+                "producer": (r or {}).get("producer"), "route": "not-a-failure", "declared": False}
     if r is None and c is None and a is None:
         return {"ok": True, "skipped": True, "reasons": []}
     r = r or {}
@@ -335,6 +397,25 @@ def _caller_file(depth: int = 2) -> str:
         return ""
 
 
+class FounderRouteRefused(PlanTicketRefused):
+    """ensure() raises this when the ticket's action routes to the founder."""
+
+
+def founder_route_problems(title: str, description: str, transcript_path=None) -> list:
+    """The founder-route judge lives in founder_route_gate.py (ASK-6247), shared
+    with the Stop hook so the two doors read one phrase list. Loaded by path,
+    like this module is: callers load exec_ticket_gate.py by path, so its
+    directory is not on sys.path. A load failure raises: a missing judge must
+    not turn into "nothing routes to the founder"."""
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "founder_route_gate.py")
+    spec = importlib.util.spec_from_file_location("founder_route_gate", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    probs = mod.ticket_problems(title, description, transcript_path)
+    return [mod.ticket_refusal_text(probs)] if probs else []
+
+
 def ensure(title: str, description: str, check_hint: str = "", defect: bool = False,
            caller: str | None = None) -> str:
     """For scripts. Returns the description to file, or raises PlanTicketRefused
@@ -356,6 +437,11 @@ def ensure(title: str, description: str, check_hint: str = "", defect: bool = Fa
     cv = consumer_verdict(title, description, caller if caller is not None else _caller_file())
     if not cv["ok"]:
         raise NoConsumerRefused(consumer_refusal_text(cv))
+    fr = founder_route_problems(title, description)
+    if fr:
+        # Founder, 2026-12-15: "not open useless tickets or reach out to me so I
+        # can tell Sana." A script has no session, so no refusal exemption here.
+        raise FounderRouteRefused(fr[0])
     out = _with_declaration(description, cv)
     if not v["check"] and check_hint:
         # The hint is the caller's declared check, the one its own code runs.
@@ -549,6 +635,11 @@ def hook(stdin) -> int:
         _log({"ts": time.time(), "verdict": "deny-consumer", "title": title[:80],
               "reasons": cv["reasons"]})
         _deny(consumer_refusal_text(cv))
+        return 0
+    fr = founder_route_problems(title, desc, data.get("transcript_path"))
+    if fr:
+        _log({"ts": time.time(), "verdict": "deny-founder-route", "title": title[:80]})
+        _deny(fr[0])
     return 0
 
 

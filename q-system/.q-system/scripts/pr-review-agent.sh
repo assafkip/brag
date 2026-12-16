@@ -690,10 +690,14 @@ post_reviewer_status() {
 # re-invokes this script had no brake. Past the cap this refuses BEFORE any tree
 # or model work, posts one comment and a PENDING status (never success: a cap is
 # not an approval, and never failure: it is not a finding), and exits 0 so the
-# caller stops instead of retrying. Raising KIPI_REVIEW_MAX_ROUNDS is the
-# deliberate way past it.
-MAX_ROUNDS="${KIPI_REVIEW_MAX_ROUNDS:-3}"
-case "$MAX_ROUNDS" in ''|*[!0-9]*) MAX_ROUNDS=3 ;; esac
+# caller stops instead of retrying.
+#
+# THERE IS NO WAY PAST IT FROM A SHELL (ASK-6627, founder 2026-12-15). This line used to
+# read KIPI_REVIEW_MAX_ROUNDS, and an agent set it to 4 to finish PR #1210. The limit is
+# now the constant 3. The only raise is cap-ladder.py's: it writes a one-round raise file
+# that review-rounds.py `allow` honours only when the ladder's own raises.jsonl holds the
+# same row. Extra rounds for a PRD or an issue go through review-cap-decide.py.
+MAX_ROUNDS=3
 # Count only USABLE rounds. A provider blip or auth failure still leaves a
 # review .md on disk, and counting those would cap a PR nobody ever reviewed
 # (PR review round 1, major). review_is_usable is the same predicate that
@@ -702,6 +706,48 @@ PRIOR_ROUNDS=0
 for _f in $(review_md_glob "$ENGINE_DIR" "$REVIEW_SLUG" "$PR"); do
   [ -f "$_f" ] && review_is_usable "$_f" && PRIOR_ROUNDS=$((PRIOR_ROUNDS + 1))
 done
+# THE COUNT IS KEYED BY THE WORK, NOT THE PR (ASK-6627). A successor PR for the same issue
+# or branch reset the per-PR count above to 0, and a renamed `.round-cap-*` marker hid the
+# capped sibling from the reopen check below. review-rounds.py keeps one row per usable
+# round keyed by issue id and head branch; the count is the larger of the two views, so
+# neither a new PR number nor a moved marker lowers it. A failed read of the PR is unknown:
+# the per-PR count stands (the same hands-off rule as the reopen check).
+WORK_ISSUE=""; WORK_BRANCH=""; _rb_ref=""; _rb_fresh=0
+if [ "$REPLAY" != "1" ] && _wm="$(gh pr view "$PR" $KIPI_GH_REPO_ARGS --json headRefName,title -q '.headRefName + "\t" + .title' 2>/dev/null)"; then
+  WORK_BRANCH="${_wm%%$'\t'*}"
+  WORK_ISSUE="$(printf '%s' "${_wm#*$'\t'}" | grep -oE 'ASK-[0-9]+' | head -1)"
+  [ -n "$WORK_ISSUE" ] || WORK_ISSUE="$(printf '%s' "$WORK_BRANCH" | grep -oiE 'ask-[0-9]+' | head -1 | tr a-z A-Z)"
+  # The base branch tip, once, for the count AND the reopen guard below: a capped head already on
+  # it is merged work, not this PR's work (ASK-7106). Fetched fresh; a stale origin/<base> hides a merge.
+  _rb_name="$(gh pr view "$PR" $KIPI_GH_REPO_ARGS --json baseRefName -q .baseRefName 2>/dev/null || true)"
+  [ -n "$_rb_name" ] || _rb_name="main"
+  # _rb_fresh says whether the tip below was fetched this run (ASK-7148): a failed fetch leaves a
+  # stale origin/<base> that hides a merge, and the reopen guard must not refuse on it.
+  if [ "${KIPI_REVIEW_LOCAL_DIFF_NO_FETCH:-0}" = 1 ] || git -C "$REVIEW_REPO" fetch -q origin "$_rb_name" 2>/dev/null; then
+    _rb_fresh=1
+  fi
+  _rb_ref="$(git -C "$REVIEW_REPO" rev-parse --verify --quiet "refs/remotes/origin/${_rb_name}^{commit}" 2>/dev/null \
+    || git -C "$REVIEW_REPO" rev-parse --verify --quiet "refs/heads/${_rb_name}^{commit}" 2>/dev/null || true)"
+  # A stale base tip counts merged capped rounds as this PR's work and caps it before the reopen
+  # guard runs (PR #1239 review, major). Unknown base, unknown count: warn and keep the per-PR
+  # count, which still caps this PR at the same limit. Same standard as the guard below.
+  if [ "$_rb_fresh" = 1 ]; then
+    _wk="$(python3 "$SCRIPT_DIR/review-rounds.py" count --dir "$ENGINE_DIR" --slug "$REVIEW_SLUG" --issue "$WORK_ISSUE" --branch "$WORK_BRANCH" --head "${HEAD_SHA:-}" --repo "$REVIEW_REPO" --base "${_rb_ref:-}" 2>/dev/null || true)"
+  else
+    # Only the other-branch arm reads the base; same-branch rows never do, so they still count
+    # (PR #1239 review round 2, major: zeroing them gave a capped branch fresh rounds on a fetch
+    # failure). An empty --issue turns the base-dependent arm off and keeps the branch arm.
+    echo "  WARN: could not fetch the base branch; other-branch rounds not counted (unknown), this branch's rounds still count" >&2
+    _wk="$(python3 "$SCRIPT_DIR/review-rounds.py" count --dir "$ENGINE_DIR" --slug "$REVIEW_SLUG" --issue "" --branch "$WORK_BRANCH" --head "${HEAD_SHA:-}" --repo "$REVIEW_REPO" 2>/dev/null || true)"
+  fi
+  case "$_wk" in ''|*[!0-9]*) _wk=0 ;; esac
+  [ "$_wk" -le "$PRIOR_ROUNDS" ] || PRIOR_ROUNDS="$_wk"
+fi
+# The cap-ladder's one-round raise, verified against the ladder's own log.
+if [ "$REPLAY" != "1" ] && [ "$PRIOR_ROUNDS" -ge 3 ]; then
+  _al="$(python3 "$SCRIPT_DIR/review-rounds.py" allow --dir "$ENGINE_DIR" --slug "$REVIEW_SLUG" --pr "$PR" --prior "$PRIOR_ROUNDS" --ladder-log "$HOME/.local/state/kipi/cap-ladder/raises.jsonl" 2>/dev/null || true)"
+  case "$_al" in ''|*[!0-9]*) ;; *) MAX_ROUNDS="$_al" ;; esac
+fi
 # A REOPEN IS NOT A NEW ROUND (ASK-5485, RULE-2026-11-19-A). On 2026-11-18 five
 # capped PRs were closed and reopened from the same branch (#610, #619, #839,
 # #847, #856) so this counter started again at 0. The per-PR count above cannot
@@ -731,6 +777,50 @@ if [ "$REPLAY" != "1" ] && [ "$PRIOR_ROUNDS" -lt "$MAX_ROUNDS" ]; then
     [ "$_ostate" = "CLOSED" ] || continue
     _oissue="$(printf '%s' "$_otitle" | grep -oE 'ASK-[0-9]+' | head -1)"
     if { [ -n "$_head" ] && [ "$_head" = "$_ohead" ]; } || { [ -n "$_myissue" ] && [ "$_myissue" = "$_oissue" ]; }; then
+      # A REOPEN NEEDS THE CAPPED WORK TO BE LIVE (ASK-6627, ASK-7106). Same rule as
+      # review-rounds.py count: the capped PR's head commit decides, not the shared issue id.
+      # PR #1231 (new work on ASK-2551, cut fresh from main) was refused as a reopen of capped
+      # #1201 although #1201's work was done: two holes.
+      #   1. The capped head was never fetched here, so the history test could not run, and
+      #      unknown meant refuse. Fetch refs/pull/<n>/head first; still unknown stays a refusal.
+      #   2. A capped head that is already an ancestor of the base branch is moot: its work
+      #      merged (through a successor), and every PR cut from main has it in its history.
+      # Otherwise: another branch is a reopen only when the capped head is in this PR's history.
+      _osha="$(gh pr view "$_n" $KIPI_GH_REPO_ARGS --json headRefOid -q .headRefOid 2>/dev/null || true)"
+      if [ -n "$_osha" ] && ! git -C "$REVIEW_REPO" cat-file -e "$_osha^{commit}" 2>/dev/null \
+         && [ "${KIPI_REVIEW_LOCAL_DIFF_NO_FETCH:-0}" != 1 ]; then
+        git -C "$REVIEW_REPO" fetch -q origin "refs/pull/$_n/head" 2>/dev/null || true
+      fi
+      if [ -n "$_osha" ] && git -C "$REVIEW_REPO" cat-file -e "$_osha^{commit}" 2>/dev/null; then
+        # The count block resolves the base tip only when ITS gh read worked. One failed read must not
+        # switch the base test off here and re-refuse merged work (PR #1232 round 2, minor): ask again.
+        if [ -z "$_rb_ref" ]; then
+          _rb_name="$(gh pr view "$PR" $KIPI_GH_REPO_ARGS --json baseRefName -q .baseRefName 2>/dev/null || true)"
+          [ -n "$_rb_name" ] || _rb_name="main"
+          # Fetched here too (ASK-7148): this path runs exactly when the count block's read failed,
+          # so nothing has refreshed origin/<base> yet, and a stale tip hides merged capped work.
+          if [ "${KIPI_REVIEW_LOCAL_DIFF_NO_FETCH:-0}" = 1 ] || git -C "$REVIEW_REPO" fetch -q origin "$_rb_name" 2>/dev/null; then
+            _rb_fresh=1
+          fi
+          _rb_ref="$(git -C "$REVIEW_REPO" rev-parse --verify --quiet "refs/remotes/origin/${_rb_name}^{commit}" 2>/dev/null \
+            || git -C "$REVIEW_REPO" rev-parse --verify --quiet "refs/heads/${_rb_name}^{commit}" 2>/dev/null || true)"
+        fi
+        if [ -n "$_rb_ref" ] && git -C "$REVIEW_REPO" merge-base --is-ancestor "$_osha" "$_rb_ref" 2>/dev/null; then
+          continue
+        fi
+        if [ "$_head" != "$_ohead" ] && [ -n "${HEAD_SHA:-}" ] \
+           && ! git -C "$REVIEW_REPO" merge-base --is-ancestor "$_osha" "$HEAD_SHA" 2>/dev/null; then
+          continue
+        fi
+        # ANOTHER BRANCH CARRYING THE CAPPED HEAD, AND THE BASE TIP COULD NOT BE FETCHED (ASK-7148).
+        # The capped work may have merged after the stale tip, and every PR cut from the real base
+        # carries it. Unknown, not refused: the same standard as the failed body read below. The
+        # round count, keyed by issue and branch, still bounds this PR.
+        if [ "$_head" != "$_ohead" ] && [ "$_rb_fresh" != 1 ]; then
+          echo "  WARN: could not fetch the base branch; reopen check of capped #$_n skipped (unknown, not refused)" >&2
+          continue
+        fi
+      fi
       # Fail closed on the allowance: no readable ladder record means refuse.
       if [ -f "$_ladder_state" ] && grep -q "/pull/$PR\"" "$_ladder_state"; then continue; fi
       # THE SUCCESSOR CARRIES ITS OWN PROOF (PR #866 rounds 1-2). The ladder state
@@ -810,9 +900,9 @@ fi
 if [ "$REPLAY" != "1" ] && { [ "$PRIOR_ROUNDS" -ge "$MAX_ROUNDS" ] || [ -n "$REOPEN_OF" ]; }; then
   CAP_MSG="review cap reached ($MAX_ROUNDS); cap-ladder.py takes this PR (woken when the cap is first hit, else its 2h run)"
   CAP_NOTE="$CAP_MSG"
-  [ -z "$REOPEN_OF" ] || CAP_MSG="PR #$PR reopens capped #$REOPEN_OF; use cap-ladder.py. Override: delete $(basename "$_m")"
+  [ -z "$REOPEN_OF" ] || CAP_MSG="PR #$PR reopens capped #$REOPEN_OF (same branch or its commits); use cap-ladder.py"
   CAP_MSG=${CAP_MSG:0:140}  # GitHub refuses a status description over 140 chars; CAP_MSG is what the pending status posts (P35)
-  [ -z "$REOPEN_OF" ] || CAP_NOTE="PR #$PR reopens capped PR #$REOPEN_OF (same branch or issue); a capped PR goes to cap-ladder.py (RCA), never a reopen. cap-ladder.py maps a PR by its sana/ask-N branch or the ASK id in its title; for a PR with neither, or to override, delete $(basename "$_m") from the reviewer pr-reviews dir"
+  [ -z "$REOPEN_OF" ] || CAP_NOTE="PR #$PR reopens capped PR #$REOPEN_OF (same branch, or it carries the capped commits and they are not on the base branch); a capped PR goes to cap-ladder.py (RCA), never a reopen. cap-ladder.py maps a PR by its sana/ask-N branch or the ASK id in its title. New work on the same ticket needs a branch cut from the base that does not carry the capped commits"
   # THE CAP DOES NOT HOLD A PR IT ALREADY APPROVED (ASK-5605). Consulting #644
   # and #645 were approved at round 3 by dry runs, so kipi/reviewer-approved was
   # never posted; every later --post hit this cap and cap-ladder.py does not take
@@ -2849,6 +2939,21 @@ if usable == "1" and os.environ.get("KIPI_USABLE_ROUND", "").isdigit():
     record["usable_round"] = int(os.environ["KIPI_USABLE_ROUND"])
 json.dump(record, open(out, "w"), indent=2)
 PY
+
+# THE WORK-KEYED ROUND ROW (ASK-6627). One row per usable round, keyed by issue id and head
+# branch, so a successor PR for the same work inherits the count at the cap check above.
+# It sits AFTER the `PY` line on purpose: test-review-degraded-provenance.sh extracts the
+# record writer by awk range ending at that line and runs it in a bare subshell, where
+# review-rounds.py and these variables do not exist. Only a usable round counts, the same
+# predicate as the per-PR count. A failed append is said, never fatal: the per-PR count
+# still stands.
+# A usable round spends the ladder's one-shot raise, if one was in play (a no-op otherwise).
+[ "$REVIEW_USABLE" = 1 ] && python3 "$SCRIPT_DIR/review-rounds.py" consume --dir "$ENGINE_DIR" --slug "$REVIEW_SLUG" --pr "$PR" 2>/dev/null
+if [ "$REVIEW_USABLE" = 1 ] && [ -n "$WORK_BRANCH$WORK_ISSUE" ]; then
+  python3 "$SCRIPT_DIR/review-rounds.py" record --dir "$ENGINE_DIR" --slug "$REVIEW_SLUG" --pr "$PR" \
+    --issue "$WORK_ISSUE" --branch "$WORK_BRANCH" --head "${HEAD_SHA:-}" --review "$REVIEW" \
+    || echo "  WARN: could not record this round against its work (issue $WORK_ISSUE, branch $WORK_BRANCH)" >&2
+fi
 
 # Severity floor, minors half: APPROVE WITH NITS is a TERMINAL state -- the loop
 # stops reworking -- so a minor found here gets no second pass. On REQUEST CHANGES

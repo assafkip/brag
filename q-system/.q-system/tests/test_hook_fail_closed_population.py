@@ -96,6 +96,14 @@ NOT_SECURITY = {
     # start in an old-setup repo; no secret or destructive path opens, and verify.sh,
     # the reviewer and the worker pick each run the same gate again.
     "new-setup-agent-hook.py",
+    # ASK-6247: a final-message gate on asks routed to the founder. A crash lets one
+    # turn end with an ask in it; no secret or destructive path opens, the crash is
+    # logged to founder-route-gate.jsonl and printed on stderr.
+    "founder_route_gate.py",
+    # ASK-6627: a turn-end gate on a founder ruling that lands nowhere code reads. A
+    # crash lets one turn end unlanded; no secret or destructive path opens, and the
+    # crash is logged to ruling-lands-gate.jsonl and printed on stderr.
+    "ruling_lands_gate.py",
     "design-engine-door.py", "enforced-claim-lint.py", "voice-lint.py",
     "voice-substance-lint.py", "voiceloop-band-lint.py", "memory-confidence-validator.py",
     "consumer-parity-check.py", "audhd-lint.py", "batch-uniformity-lint.py",
@@ -123,6 +131,11 @@ NOT_SECURITY = {
     # already degrades to a notice (not a refusal) wherever no registry exists,
     # which is 23 of 24 instances.
     "stat-verify.py",
+    # ASK-6627: refuses an agent's write to the review-cap ledgers. Not a security gate in this
+    # file's sense: it opens no secret, credential or destructive path, the reader's own
+    # cross-check (grant vs decision row, raise vs ladder row) still has to accept whatever
+    # got through, and the script itself refuses on a crash when the call names a ledger.
+    "review-cap-ledger-guard.py",
 }
 
 
@@ -630,8 +643,16 @@ def _settings_merge():
     spec = importlib.util.spec_from_file_location("kipi_settings_merge",
                                                   ROOT / "kipi-settings-merge.py")
     mod = importlib.util.module_from_spec(spec)
+    # Restored after the load (ASK-6627, PR #1225 CI red): the flag stayed True for the rest of the
+    # process, and test_review_cap_state_walk.py, run later in the same worker, then read a tree
+    # that moved between rounds ("delta True, expected False" on 6 of its 50 states). It failed
+    # whenever verify's --ff ordering put this file first, and on origin/main the same way.
+    prior = sys.dont_write_bytecode
     sys.dont_write_bytecode = True
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        sys.dont_write_bytecode = prior
     return mod
 
 

@@ -320,8 +320,30 @@ APPROVES = ("APPROVE", "APPROVE WITH NITS")
 
 
 def review_cap_rounds() -> int:
-    raw = os.environ.get("KIPI_REVIEW_MAX_ROUNDS", "")
-    return int(raw) if raw.isdigit() else REVIEW_MAX_ROUNDS
+    # A constant since ASK-6627: the reviewer no longer reads KIPI_REVIEW_MAX_ROUNDS (an agent
+    # set it to 4 to finish PR #1210), so a ladder that still read it would disagree with
+    # the reviewer about when a PR is capped.
+    return REVIEW_MAX_ROUNDS
+
+
+def _rounds_mod():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("review_rounds_ladder", str(HERE / "review-rounds.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def raise_one_round(slug: str, pr_number) -> None:
+    """The ladder's ONE channel past the review cap (ASK-6627): a one-shot raise token.
+
+    Replaces `env KIPI_REVIEW_MAX_ROUNDS=n`, which any agent shell could also set. Writes the
+    raise file the reviewer reads and the same row in this ladder's raises.jsonl, which the
+    reviewer requires to agree. It names no round: the reviewer grants one round beyond its OWN
+    count, so the two can never disagree about the number (PR #1225 round 1).
+    """
+    _rounds_mod().write_raise(str(REVIEWS), slug, str(pr_number), now().isoformat(),
+                              str(STATE.parent / "raises.jsonl"))
 
 
 def review_record(reviews: Path, slug: str, pr_number) -> dict:
@@ -976,7 +998,85 @@ def open_from_branch(slug: str, branch: str, title: str, body: str) -> tuple[boo
         return True, ""        # the branch exists and holds nothing to resume
     rc, out = run(GH + ["pr", "create", "-R", slug, "--head", branch, "--base", "main",
                         "--title", title, "--body", body])
-    return (rc == 0), (out.splitlines()[-1] if rc == 0 and out else "")
+    url = out.splitlines()[-1] if rc == 0 and out else ""
+    m = re.search(r"/pull/(\d+)\s*$", url)
+    if m:
+        # A successor inherits the work's round count (ASK-6627), so the ladder's own PR
+        # would be capped on arrival. This is the ladder's one raised round for it.
+        try:
+            raise_one_round(slug, m.group(1))
+        except Exception as exc:  # the successor is open; say it, do not undo it
+            print(f"WARN: successor raise not written for {url}: {exc}", file=sys.stderr)
+    return (rc == 0), url
+
+
+def _blob(slug: str, path: str, ref: str):
+    """Blob sha of path at ref; "" when absent (404); None when gh failed for another reason."""
+    rc, out = run(GH + ["api", f"repos/{slug}/contents/{path}?ref={ref}", "--jq", ".sha"])
+    if rc == 0:
+        return out.strip()
+    return "" if "404" in out else None
+
+
+def pr_diff_on_main(slug: str, pr: dict) -> bool:
+    """True when every file the PR touches is byte-identical on main (blob shas), so the PR adds nothing.
+
+    Content, not ancestry: a squash merge leaves the branch ahead of main forever, so an
+    ancestor test calls a merged PR unmerged. A fault or a file list too large to compare reads
+    as False: an unsure ladder climbs the PR rather than closing work that may not have landed.
+    """
+    head = pr.get("headRefOid") or pr.get("headRefName", "")
+    rc, ahead = run(GH + ["api", f"repos/{slug}/compare/main...{pr.get('headRefName', '')}", "--jq", ".ahead_by"])
+    if rc == 0 and ahead.strip() == "0":
+        return True
+    files = branch_files(slug, pr.get("headRefName", ""))
+    if not files or len(files) > 100:
+        return False
+    for f in files:
+        a, b = _blob(slug, f, "main"), _blob(slug, f, head)
+        if a is None or b is None or a != b:
+            return False
+    return True
+
+
+def closed_ticket_pr(issue: str, t: dict, pr: dict, slug: str, apply: bool, report: list, rung: int = 0) -> str:
+    """An OPEN capped PR whose ticket is closed (ASK-7106). "closed", "retry" or "climb".
+
+    "retry" is a close that did not happen (dry run, or gh failed): the caller must neither
+    climb the PR nor stamp it handled, so the next run looks again (PR #1230 round 1).
+
+    Never a silent skip. The ladder CLOSES the PR (branch kept, reopen to undo) when
+      - its diff is already on main (the ticket's Done is true, the PR is dead weight), or
+      - the ticket is canceled or duplicate: the work was killed on purpose, and resuming it
+        without a ruling is wrong, or
+      - the ticket is completed, the diff is not on main and the ladder has climbed three
+        rungs: rung 4 files sub-tickets, flips the ticket's state and records a founder ask,
+        all of which assume a live ticket (PR #1230 round 2, reproduced).
+    Otherwise (completed, work not landed, rungs 1 to 3) it climbs like any capped PR.
+    """
+    st = t.get("state_type")
+    n = pr["number"]
+    if slug and pr_diff_on_main(slug, pr):
+        why = f"{issue} is {st} in Linear and this PR's diff is already on main; superseded"
+    elif st != "completed":
+        why = f"{issue} is {st} in Linear (the work was killed on purpose) and the PR's work is not on main; the ladder does not resume it"
+    elif rung >= 3:
+        why = (f"{issue} is {st} in Linear, the PR's work is not on main, and the ladder spent {rung} rungs on it; "
+               "rung 4 assumes a live ticket")
+    else:
+        say(f"{issue}: PR #{n} is open and capped but {issue} is {st} in Linear; the PR is the unit of "
+            "work, so it is climbed anyway")
+        return "climb"
+    if not apply:
+        say(f"[dry] {issue}: would close PR #{n}: {why}")
+        return "retry"
+    if close_pr(slug, pr, f"Closed by {JOB}: {why}. Branch kept. Reopen this PR to undo."):
+        say(f"{issue}: closed PR #{n}: {why}")
+        report.append({"issue": issue, "rung": rung, "decision": "CLOSE-CLOSED-TICKET", "pr": n, "note": why})
+        return "closed"
+    report.append({"issue": issue, "rung": rung, "decision": "RETRY", "red": True, "pr": n})
+    say(f"{issue}: {why}, but the close failed; PR #{n} stays and the next run retries")
+    return "retry"
 
 
 def changed_on_main(slug: str, since_sha: str) -> list:
@@ -1218,6 +1318,29 @@ CLOSE_FLAG = "close_reason_posted"
 PR_UNCLOSED = "RED: the cancel landed but the PR did not close"
 
 
+def split_dor(issue: str, outcome: str, check: str, rca_ref: str, branch: str, r: int) -> str:
+    """The DoR a SPLIT files. Its Files line says UNKNOWN on purpose (ASK-7125).
+
+    It used to read "start from branch sana/ask-NNNN and the RCA's NEXT section",
+    and parallel_eligibility.dor_files() mined `sana/ask-NNNN` out of that as a
+    DECLARED path -- a span overlapping no real file, so the dispatcher ruled the
+    ticket parallel against everything and two lanes could edit one file. The
+    backfill could not repair it either: it reads as already readable.
+
+    A split's paths genuinely are not known yet; the next step is the worker's
+    recon from the parent's branch. `unknown` is the word both readers already
+    honour: dor_files returns None (sequential) and dor-files-backfill.py leaves
+    the ticket alone instead of guessing. The branch still rides in the line, for
+    the human and the worker who need it.
+    """
+    return (f"Split from {issue} by {JOB}, rung {r}. RCA: {rca_ref}.\n\n"
+            f"## Definition of Ready\n\n* **Outcome:** {outcome}\n"
+            f"* **Files:** unknown until recon; start from branch {branch} and the "
+            f"RCA's NEXT section.\n"
+            f"* **Check:** {check}\n"
+            f"* **Not doing:** anything outside this outcome.\n")
+
+
 def apply_decision(issue: str, d: dict, t: dict, pr: dict | None, slug: str, r: int, row: dict) -> str:
     branch = f"{LANE_PREFIX}{issue.lower()}"
     rca_ref = d.get("rca") or "none"
@@ -1231,11 +1354,10 @@ def apply_decision(issue: str, d: dict, t: dict, pr: dict | None, slug: str, r: 
             subs = [(f"{t.get('title') or issue} (split after cap)", nxt)]
         made = []
         for title, outcome in subs[:5]:
-            dor = (f"Split from {issue} by {JOB}, rung {r}. RCA: {rca_ref}.\n\n"
-                   f"## Definition of Ready\n\n* **Outcome:** {outcome}\n"
-                   f"* **Files:** start from branch {branch} and the RCA's NEXT section.\n"
-                   f"* **Check:** {section(d.get('text', ''), 'REFUTE') or 'the parent RCA REFUTE line'}\n"
-                   f"* **Not doing:** anything outside this outcome.\n")
+            dor = split_dor(
+                issue, outcome,
+                section(d.get("text", ""), "REFUTE") or "the parent RCA REFUTE line",
+                rca_ref, branch, r)
             # needs-triage: an unattended filer marks its output (ASK-882,
             # linear-filer-label-lint.py). The DoR makes it workable anyway.
             ident = lin("create", parent=issue, title=title[:200], description=dor,
@@ -1445,6 +1567,43 @@ def run_logged(argv: list, log: Path, env: dict, timeout: int = 2700) -> int:
 DELTA_TRIES = 3                       # failed delta-review runs before the PR takes its rung
 
 
+def delta_died(row: dict, key: str) -> bool:
+    """True when the delta review of `key` started and left no result: the ladder
+    was killed mid-run (ASK-6247). Two shapes: the in-flight marker, or an entry
+    in delta_reviewed with no rc (what the old code wrote before the run, so a
+    stale hold written by it heals with no hand edit of the state file)."""
+    if key in (row.get("delta_inflight") or {}):
+        return True
+    ent = (row.get("delta_reviewed") or {}).get(key)
+    return isinstance(ent, dict) and "rc" not in ent
+
+
+def hold_applies(row: dict, sigs: list) -> bool:
+    """The 20 h memory counts unless a delta review died AND this cap set can still
+    retry it. PR #1215 round 1: a dead key voided the hold for the issue forever
+    once another cap joined the row, so it re-climbed (an RCA and a Linear comment)
+    every run. Only an all-approvedmoved cap set reaches delta_review()."""
+    if not (sigs and all(s.startswith("approvedmoved:") for s in sigs)):
+        return True
+    # PR #1215 round 2: only the keys THIS cap set names; a dead marker of another PR
+    # is not retried by this rung, so it must not void this hold.
+    mine = {x.split(":", 1)[1].split("@")[0] for x in sigs}
+    return not any(delta_died(row, k) for k in mine)
+
+
+def prune_died(row: dict, keep: str = "") -> None:
+    """Drop died-step markers the delta rung will never retry (the cap set moved on).
+    `keep` is the one key this run is about to retry."""
+    infl = row.get("delta_inflight") or {}
+    for k in [k for k in infl if k != keep]:
+        infl.pop(k)
+    if not infl:
+        row.pop("delta_inflight", None)
+    ents = row.get("delta_reviewed") or {}
+    for k in [k for k in ents if k != keep and delta_died(row, k)]:
+        ents.pop(k)
+
+
 def mark_handled(state: dict, issue: str, row: dict, sigs: list, **fields) -> None:
     """The one writer of the 20 h handled memory that main() reads before climb().
 
@@ -1470,10 +1629,24 @@ def delta_review(issue: str, sigs: list, pr: dict, slug: str, row: dict, state: 
     overrides the cap by hand any more: PR #892 needed KIPI_REVIEW_MAX_ROUNDS=4.
     """
     key = f"{slug}#{pr['number']}"
-    if key in (row.get("delta_reviewed") or {}):
+    died = delta_died(row, key)
+    if key in (row.get("delta_reviewed") or {}) and not died:
         return None
     if not apply:
-        return f"[dry] {issue}: PR #{pr['number']} approved at the cap, then moved; would review the delta once"
+        return (f"[dry] {issue}: PR #{pr['number']} approved at the cap, then moved; would "
+                f"{'retry the delta review that died' if died else 'review the delta once'}")
+    if died:
+        # A step that died is a failed try, counted, so a review that kills its
+        # caller every time still ends at the normal rung after DELTA_TRIES.
+        row.get("delta_reviewed", {}).pop(key, None)
+        (row.get("delta_inflight") or {}).pop(key, None)
+        fails = int((row.get("delta_failed") or {}).get(key, 0)) + 1
+        row.setdefault("delta_failed", {})[key] = fails
+        if fails >= DELTA_TRIES:
+            row.setdefault("delta_reviewed", {})[key] = {"head": pr.get("headRefOid", ""), "at": now().isoformat(),
+                                                         "rc": "died"}
+            write_state(state)
+            return None
     if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("CAP_LADDER_REVIEWER"):
         return f"{issue}: REFUSED under pytest: CAP_LADDER_REVIEWER not redirected (live reviewer)"
     path = next((t.get("path") for t in tgts if t.get("slug") == slug and t.get("path")), "")
@@ -1485,22 +1658,32 @@ def delta_review(issue: str, sigs: list, pr: dict, slug: str, row: dict, state: 
     if late:
         return late
     rec = review_record(REVIEWS, slug, pr["number"])
-    env = dict(os.environ, KIPI_REVIEW_MAX_ROUNDS=str(int(rec.get("usable_round") or review_cap_rounds()) + 1),
-               KIPI_FLEET_API_KEYS="0")   # reviews bill the plan (ASK-4857)
-    # Recorded BEFORE the run: a review that crashes is not asked again (one per PR).
-    row.setdefault("delta_reviewed", {})[key] = {"head": pr.get("headRefOid", ""), "at": now().isoformat()}
-    mark_handled(state, issue, row, sigs)
+    raise_one_round(slug, pr["number"])
+    env = dict(os.environ, KIPI_FLEET_API_KEYS="0")   # reviews bill the plan (ASK-4857)
+    # ASK-6247 / PR #1210: this used to stamp "handled" and spend the one shot HERE,
+    # before the run. A caller's 165 s timeout killed the ladder mid-review and the
+    # PR then waited 20 h for a review that never finished. Now only an in-flight
+    # marker is written before the run (no hold, no spent shot); a run that dies
+    # leaves the marker, and delta_died() reads it as a failed try on the next run.
+    # The hold and the spent shot are written after the run returns, below.
+    row.setdefault("delta_inflight", {})[key] = {"head": pr.get("headRefOid", ""), "at": now().isoformat()}
+    state[issue] = row
     write_state(state)
     log = STATE.parent / "reviews" / f"{slug.replace('/', '_')}-pr-{pr['number']}-delta.log"
     rc = run_logged(REVIEWER + [str(pr["number"]), "--repo", path, "--issue", issue, "--post"], log, env)
-    row["delta_reviewed"][key]["rc"] = rc
+    row["delta_inflight"].pop(key, None)
+    row.setdefault("delta_reviewed", {})[key] = {"head": pr.get("headRefOid", ""), "at": now().isoformat(), "rc": rc}
     fails = int((row.get("delta_failed") or {}).get(key, 0)) + (1 if rc != 0 else 0)
+    if rc == 0 or fails >= DELTA_TRIES:
+        mark_handled(state, issue, row, sigs)       # the step finished: now it may hold
+    else:
+        state[issue] = row
     if rc != 0 and fails < DELTA_TRIES:
         # pr-review-agent.sh exits 0 on every review it ran, approve or not, so
         # any other rc is a review that never ran (PR #913 round 1, finding 2:
         # rc 127 from a launchd PATH with no claude; round 2: its exit-1 paths).
-        # The shot stays unspent for DELTA_TRIES runs, spaced by the 20h handled
-        # memory; after that the PR takes the normal rung.
+        # The shot stays unspent for DELTA_TRIES runs, with no hold (a review that
+        # never ran is not handled); after that the PR takes the normal rung.
         row["delta_reviewed"].pop(key)
         row.setdefault("delta_failed", {})[key] = fails
     if rc != 0:
@@ -1611,11 +1794,15 @@ def climb(issue: str, sigs: list, t: dict, pr: dict | None, slug: str, state: di
           apply: bool, tgts: list, report: list) -> str:
     row = state.get(issue) or {}
     if pr and sigs and all(s.startswith("approvedmoved:") for s in sigs):
+        if apply:
+            prune_died(row, keep=f"{slug}#{pr['number']}")
         out = delta_review(issue, sigs, pr, slug, row, state, apply, tgts, report)
         if out is not None:
             return out
         # Its one delta review is spent: a second move after it is a cap like any other.
         sigs = [f"reviewcap:{slug}#{pr['number']}"]
+    if apply:
+        prune_died(row)     # the normal rung is taken: a died delta key is not retried, so it must not void the hold
     r = int(row.get("rung", 0)) + 1
     kind = sigs[0].split(":", 1)[0]
     why = f"{kind} cap ({', '.join(s.split(':', 1)[0] for s in sigs)})"
@@ -1871,7 +2058,7 @@ def main(argv=None) -> int:
             row = state.get(issue) or {}
             # HANDLED IS A 20-HOUR MEMORY, NOT A FOREVER SKIP: a signature still
             # here a night later means a clear failed, and acting again recovers it.
-            if (set(sigs) <= set(row.get("handled") or []) and row.get("last_at")
+            if (hold_applies(row, sigs) and set(sigs) <= set(row.get("handled") or []) and row.get("last_at")
                     and now() - datetime.fromisoformat(row["last_at"]) < timedelta(hours=20)):
                 if args.issue:   # the one-issue run says why it did nothing (PR #928 review, minor 3)
                     say(f"{issue}: handled at {row['last_at']}; this cap waits 20h from then")
@@ -1879,10 +2066,11 @@ def main(argv=None) -> int:
             t = ticket(issue)
             if t is None:
                 continue
-            if t.get("state_type") in DEAD_TYPES:
-                state.pop(issue, None)      # its ask, if any, ends in sweep_dead_asks
-                continue
             pr = prs_by_issue.get(issue)
+            if t.get("state_type") in DEAD_TYPES:
+                if not pr:
+                    state.pop(issue, None)      # its ask, if any, ends in sweep_dead_asks
+                    continue
             slug = slug_by_pr.get((issue, pr["number"])) if pr else project_slug.get(t.get("project", ""))
             if not slug:
                 say(f"{issue}: project {t.get('project') or '(none)'} has no dispatch target; "
@@ -1899,6 +2087,18 @@ def main(argv=None) -> int:
             if live(issue, pr):
                 say(f"{issue}: a run is live on it; the ladder looks again at its next run (every 2h)")
                 continue
+            if pr and t.get("state_type") in DEAD_TYPES:
+                # THE PR IS THE UNIT OF WORK, NOT THE TICKET (ASK-7106). This was a silent
+                # `continue`: PR #1225 sat open and capped under ASK-6627, which the GitHub-Linear
+                # link had already closed, and the 08:25Z run said "20 capped, 0 climbed" with no
+                # line for it. After lane_hold and live on purpose: a close is a write to a PR a
+                # live lane may be merging (PR #1230 round 1).
+                verdict = closed_ticket_pr(issue, t, pr, slug, args.apply, report, int(row.get("rung", 0)))
+                if verdict == "closed":
+                    state.pop(issue, None)
+                    continue
+                if verdict == "retry":
+                    continue      # superseded, not closed: climbing it would spend a rung on dead work
             if done >= args.limit:
                 say(f"{issue}: over the limit of {args.limit}; it climbs at the next run")
                 report.append({"issue": issue, "rung": row.get("rung", 0), "waiting_on": "the next run (limit)"})

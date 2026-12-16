@@ -255,8 +255,8 @@ def detect_dark_jobs(_ctx) -> list:
     return out
 
 
-def detect_failing_jobs(_ctx) -> list:
-    """Loaded, but the last run exited non-zero."""
+def detect_failing_jobs(_ctx, verdicts=None) -> list:
+    """Loaded, but the last run exited non-zero, and not a declared verdict exit."""
     try:
         listing = subprocess.run(["launchctl", "list"], capture_output=True,
                                  text=True, timeout=15).stdout
@@ -272,9 +272,185 @@ def detect_failing_jobs(_ctx) -> list:
             continue
         if status in ("0", "-"):
             continue
+        if verdicts is None:
+            verdicts = _watchdog().load_verdict_exits()
+        if _watchdog().verdict_reason(label, status, verdicts):
+            continue  # a declared verdict exit (launchd-verdict-exits.json, ASK-1687)
         out.append(launchd_finding("launchd-failing", label,
                                    launchd_exit_detail(status)))
     return out
+
+
+def _watchdog():
+    """launchd-health-check.py beside this file: the one owner of the verdict-exit map."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("wd_verdict", HERE / "launchd-health-check.py")
+    wd = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wd)
+    return wd
+
+
+def _list_exit_codes() -> dict:
+    """{label: status column} from `launchctl list`; {} when it cannot be read."""
+    try:
+        listing = subprocess.run(["launchctl", "list"], capture_output=True,
+                                 text=True, timeout=15).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    out = {}
+    for line in listing.splitlines()[1:]:
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            out[parts[2]] = parts[1]
+    return out
+
+
+# ASK-2551 was reopened at 15:15Z on 2026-12-15 by a flapping exit 2 while the
+# job's very next run exited 0, and nothing ever closed it again: the row in
+# ticket-producers.json promised "closes the ticket when it passes" and no code
+# did. This is that code, for launchd-failing only: the one finding whose check
+# (the job's last exit) is cheap, local and unambiguous.
+OPEN_STATE_TYPES = ("triage", "backlog", "unstarted", "started")
+CLOSE_COMMENT = ("Closed by {filer}: `{label}` last exit is now {now} "
+                 "({why}). If it fails again, the same key reopens this ticket.")
+
+
+def _done_state_id(ls, team_id: str) -> str:
+    """The team's first `completed` state (Done), or "" when it has none."""
+    nodes = (((ls.graphql(ls.TEAM_STATES_QUERY, {"teamId": team_id}).get("team") or {})
+              .get("states") or {}).get("nodes") or [])
+    done = sorted((n for n in nodes if n.get("type") == "completed"),
+                  key=lambda n: n.get("position") or 0)
+    return done[0]["id"] if done else ""
+
+
+def parse_launchctl_print(text: str) -> tuple:
+    """(runs, last_exit) from `launchctl print` text; None for a field that is
+    missing or not a number. "last exit code = (never exited)" is None, never 0."""
+    runs = re.search(r"^\s*runs = (\d+)\s*$", text, re.M)
+    last = re.search(r"^\s*last exit code = (-?\d+)\s*$", text, re.M)
+    return (int(runs.group(1)) if runs else None, int(last.group(1)) if last else None)
+
+
+def _ran_clean(label: str) -> bool:
+    """True only on evidence of a real run that ended clean: `launchctl print`
+    shows runs > 0 and a numeric last exit code of 0.
+
+    Scar, PR #1204 round 1 (major): `launchctl list` prints Status 0 for a job
+    that has NEVER exited (after a reboot, bootout/bootstrap, install-plist.sh,
+    a plugin sync), so the list column alone closed open tickets with a false
+    "recovered" claim. `runs` counts runs since the job was loaded, so runs > 0
+    is a run that happened after the last reload. launchctl exposes no run
+    timestamp, so "after the ticket was filed" is not checked: a clean run since
+    the last load is the strongest local evidence, and a never-run or unreadable
+    job stays open (unknown is not recovered)."""
+    try:
+        res = subprocess.run(["launchctl", "print", f"gui/{os.getuid()}/{label}"],
+                             capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if res.returncode != 0:
+        return False
+    runs, last = parse_launchctl_print(res.stdout)
+    return bool(runs and runs > 0 and last == 0)
+
+
+def _under_test() -> bool:
+    """True inside any test process. PYTEST_CURRENT_TEST alone is not enough:
+    test_launchd_health_check.py runs its checks at module level, during
+    collection or standalone, where that variable is unset (PR #1201 round 1,
+    major 1, reproduced by the reviewer)."""
+    # getattr, not the dotted name: test-single-writer-agents-file.py counts a
+    # file that spells the argv attribute as a label-generic plist writer, and
+    # this file already names LaunchAgents (PR #1201 CI, capability gate).
+    return bool(os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("KIPI_TEST") == "1"
+                or "pytest" in sys.modules
+                or os.path.basename((getattr(sys, "argv", None) or [""])[0]).startswith("test"))
+
+
+def close_recovered_launchd(apply: bool, filer: str = "fleet-health-daily.py",
+                            linear=None, statuses=None, verdicts=None, ran_clean=None) -> dict:
+    """Close every OPEN launchd-failing ticket whose job's last exit is 0 or a
+    declared verdict exit. Only labels `launchctl list` shows are judged: a job
+    that vanished is the dark detector's question, never a silent close.
+
+    A status-0 label closes only when `ran_clean(label)` proves a real clean run
+    (see _ran_clean); a never-exited job keeps its ticket.
+
+    `linear`, `statuses` ({label: status column}), `verdicts` and `ran_clean` are
+    injected by the tests so no test reaches Linear or launchd."""
+    result = {"closed": 0, "errors": 0}
+    if linear is None and _under_test():
+        # Scar, 2026-12-15, this PR's own first test run: test_launchd_health_check.py
+        # drives run() with Linear stubbed only at file_linear_findings, so this new
+        # call reached real Linear and closed ASK-2551. A test reaches this function
+        # only with an injected `linear`; anything else is refused here.
+        result["skipped"] = "test run without an injected linear"
+        return result
+    statuses = _list_exit_codes() if statuses is None else statuses
+    if not statuses:
+        return result
+    if verdicts is None:
+        verdicts = _watchdog().load_verdict_exits()
+    want = {}
+    for label, status in statuses.items():
+        if status == "-":
+            continue
+        if status == "0":
+            want[finding_key("launchd-failing", label)] = (label, "0", "a clean run")
+            continue
+        why = _watchdog().verdict_reason(label, status, verdicts)
+        if why:
+            want[finding_key("launchd-failing", label)] = (label, status, f"its declared verdict exit: {why}")
+    if not want:
+        return result
+    ls = linear
+    if ls is None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("ls", HERE / "linear-sync.py")
+        ls = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ls)
+    try:
+        team_id, _project, remote_keys = ls.fetch_remote_state(TEAM_KEY, HEALTH_PROJECT)
+        ledger = ls.read_ledger()
+    except Exception as exc:  # noqa: BLE001 - a close pass must not crash the run
+        print(f"  linear unreachable, recovered tickets NOT closed: {type(exc).__name__}",
+              file=sys.stderr)
+        result["errors"] += 1
+        return result
+    for key, (label, now, why) in sorted(want.items()):
+        if key not in remote_keys and key not in ledger:
+            continue
+        try:
+            tracked = _tracked_issue(ls, key, remote_keys, ledger)
+            # An ALLOWLIST of open types. CLOSED_STATE_TYPES misses Linear's
+            # `duplicate` type, and the first test leak moved ASK-3348 from
+            # Duplicate to Done (2026-12-15).
+            if not tracked or tracked.get("state_type") not in OPEN_STATE_TYPES:
+                continue
+            if now == "0" and not (ran_clean or _ran_clean)(label):
+                continue  # never exited / unreadable is not recovered
+            if not apply:
+                result["closed"] += 1  # would close
+                continue
+            state_id = _done_state_id(ls, tracked.get("team_id") or team_id)
+            if not state_id:
+                continue
+            ls.graphql(ls.COMMENT_CREATE, {"input": {
+                "issueId": tracked["linear_id"],
+                "body": CLOSE_COMMENT.format(filer=filer, label=label, now=now, why=why)}})
+            data = ls.graphql(ls.ISSUE_UPDATE, {"id": tracked["linear_id"],
+                                                "input": {"stateId": state_id}})
+            if not (data.get("issueUpdate") or {}).get("success"):
+                raise RuntimeError(f"issueUpdate refused for {key}")
+            print(f"  closed {tracked.get('identifier') or key}: {label} last exit {now}")
+            result["closed"] += 1
+        except Exception as exc:  # noqa: BLE001 - one ticket's failure is not the run's
+            print(f"  closing {key} FAILED: {type(exc).__name__}", file=sys.stderr)
+            result["errors"] += 1
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2679,7 +2855,131 @@ def read_sweep_history(path=None) -> list:
     return rows
 
 
-def sweep_findings(rows) -> list:
+def read_reach_audit():
+    """{instance name: audit row} from `fleet-reach-audit.py --json`, or None.
+
+    NO `-> dict | None`, for consistency with every other annotation in this file,
+    which is a bare `list` or `dict`. CORRECTING the reason the first ASK-3678
+    commit gave for removing it: it claimed the union would be evaluated at import
+    time and take the WHOLE daily sweep down under the `/usr/bin/python3` that
+    com.kipi.fleet-health.plist runs. That is wrong here -- line 56 is
+    `from __future__ import annotations`, so PEP 563 keeps every annotation in
+    this module a string and a PEP 604 union in a def line is never evaluated.
+    The removal is harmless and stays; the stated danger was not real, and a
+    why-comment teaching a false language fact is worse than no comment.
+
+    WHY (ASK-3678): `failed_names` is a list of names and nothing else, so every
+    newly-failing instance read as "stopped receiving fleet updates" whether the
+    updater had a defect or had correctly refused. kipi-update.sh:4037 refuses an
+    instance whose sync scope is dirty precisely so it never packages a person's
+    uncommitted edits into an infra commit, and fleet-reach-audit.py exists to
+    name that split (`founder` vs `fleet-written`). ASK_AI_consultant spent a Sana
+    dispatch to learn its one blocker was `.claude/settings.json`, kind `founder`.
+
+    None, never {}, when the audit could not run. The caller files as it did
+    before on None: a reach reader that cannot read must not silence a finding.
+    """
+    audit = REPO_ROOT / "fleet-reach-audit.py"
+    if not audit.is_file():
+        return None
+    try:
+        res = subprocess.run([sys.executable, str(audit), "--json"],
+                             capture_output=True, text=True, timeout=300,
+                             env=_git_env())
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"  sweep-degraded: reach audit did not run: {type(exc).__name__}",
+              file=sys.stderr)
+        return None
+    if res.returncode != 0:
+        print(f"  sweep-degraded: reach audit exited {res.returncode}", file=sys.stderr)
+        return None
+    try:
+        parsed = json.loads(res.stdout)
+    except ValueError:
+        print("  sweep-degraded: reach audit produced no parseable JSON", file=sys.stderr)
+        return None
+    if not isinstance(parsed, list):
+        return None
+    # Stamped HERE, by the one reader, so the time travels with the row it
+    # describes. `_reach_reason` renders it into unhashed text that can outlive
+    # this read by days (ASK-3678 round-2 review, major), and a reason with no
+    # read-time would read as current when it is not.
+    read_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+    return {r["name"]: dict(r, read_at=read_at)
+            for r in parsed if isinstance(r, dict) and r.get("name")}
+
+
+def _correct_refusal(audited: dict) -> bool:
+    """True when this instance's ONLY blockers are a person's own work.
+
+    `founder` is fleet-reach-audit.py's residual class: not a blob the skeleton
+    ever wrote at that path, not staged-only, not in the never-commit stanza. The
+    updater declining it is the guard working, so it is not a regression.
+
+    A single `fleet-written` or `staged-only` path alongside it is still the
+    updater's own abandoned exhaust and still gets filed -- the verdict reads
+    BLOCKED-FOUNDER for the mix, and suppressing the mix would hide the half
+    that is a real defect.
+
+    `never-commit` rides WITH `founder` and not against it (ASK-3678 round-2
+    review, minor). fleet-reach-audit.py's own classify() says it is a tracked
+    path the shipped never-commit stanza ignores, which kipi-update.sh untracks
+    BEFORE its dirty-tree guard runs (ASK-605) -- so it is not what the updater
+    refused over. Demanding every blocker be `founder` filed a correct refusal as
+    a regression the moment one such path appeared next to the person's work, and
+    that is the common case: the stanza covers settings and state files that go
+    dirty on their own. The verdict check still carries the rest of the rule --
+    only a BLOCKED-FOUNDER verdict can be suppressed, so a never-commit-ONLY
+    block reads BLOCKED-FLEET, explains no refusal, and still files.
+    """
+    blocked = audited.get("blocked_by") or []
+    if audited.get("verdict") != "BLOCKED-FOUNDER" or not blocked:
+        return False
+    return all(item.get("kind") in ("founder", "never-commit") for item in blocked)
+
+
+def _reach_reason(audited: dict) -> str:
+    """The audit's own verdict and blocking paths, as the finding's VOLATILE text.
+
+    So the reader does not have to re-run the audit the Action line names. That
+    round trip is what ASK-3678 cost: the ticket said "run the audit for the
+    reason" and the reason was one line of output.
+
+    Goes in `finding["volatile"]`, never in `body`: every word here is live git
+    state re-read on every daily run, and `finding_hash` covers the body (see
+    both docstrings). Hashed, a person touching one more file overnight would
+    restamp the Linear issue and buy a false "1 updated" Slack line on a fleet
+    where no sweep ran. The read-time stamp is the price of that choice: between
+    rewrites this text can lag the audit, and it says when it was read. It rides
+    ON the audited row (`read_at`, written by `read_reach_audit`) rather than
+    being passed beside it, so the time and the thing it describes cannot drift
+    apart -- a row with no stamp is one a test built, and says so.
+    """
+    verdict = audited.get("verdict")
+    paths = ", ".join(f"`{item.get('path')}` ({item.get('kind')})"
+                      for item in (audited.get("blocked_by") or []))
+    red = ", ".join(audited.get("gates_red") or [])
+    if paths:
+        detail = paths
+    elif red:
+        detail = f"red gate: {red}"
+    elif verdict == "WOULD-SYNC":
+        # Measured 2026-12-16: 8 of 9 regression findings land here. The audit
+        # replicates ONE refusal, kipi-update.sh's dirty-tree guard, so a sweep
+        # that failed by any other route reads clean when re-checked later. Say
+        # that the reason is still unknown rather than letting a bare WOULD-SYNC
+        # read as "the audit disagrees with the sweep" (sp-b9248f44).
+        detail = ("nothing blocks it NOW, so either the blocker cleared since the "
+                  "sweep or the sweep failed by a route this audit does not model "
+                  "(a red pre-commit gate, or an error mid-sync). Reason still unknown")
+    else:
+        detail = "no blocking path reported"
+    read_at = audited.get("read_at") or "an unrecorded time"
+    return (f"\nReason, as `fleet-reach-audit.py` read it at {read_at}: "
+            f"{verdict} - {detail}.\n")
+
+
+def sweep_findings(rows, reach=None) -> list:
     # An --only run measures one instance; it says nothing about the fleet.
     rows = [r for r in rows if not r.get("only")]
     if not rows:
@@ -2703,18 +3003,28 @@ def sweep_findings(rows) -> list:
         for name in names:
             if name in before:
                 continue
+            audited = (reach or {}).get(name) or {}
+            # ASK-3678. An instance the audit has no row for, or a run where the
+            # audit could not read anything, files exactly as before.
+            if _correct_refusal(audited):
+                continue
             findings.append({
                 "subject": f"sweep-regressed-{name}",
                 "title": f"{name} stopped receiving fleet updates",
                 "body": (f"{stamp}.\n\n`{name}` failed this sweep and did not fail the "
                          f"previous {latest.get('mode', '?')} sweep ({prev.get('ts', '?')}).\n\n"
                          "## Action\nRun `python3 fleet-reach-audit.py` for the reason."),
+                # Live state, deliberately OUTSIDE the hash. See `issue_description`
+                # and `finding_hash`: the body restates the sweep, which is a
+                # written row and does not move; this restates the audit, which is
+                # today's git status of someone's checkout and moves constantly.
+                "volatile": _reach_reason(audited) if audited else "",
             })
     return findings
 
 
 def detect_sweep_degraded(_ctx) -> list:
-    return sweep_findings(read_sweep_history())
+    return sweep_findings(read_sweep_history(), reach=read_reach_audit())
 
 
 DETECTORS = [
@@ -2899,7 +3209,14 @@ _HASH_MARKER_RE = re.compile(r"<!--\s*kipi-hash:\s*([0-9a-f]+)\s*-->")
 
 
 def finding_hash(finding: dict) -> str:
-    """Hash of what the renderer owns: the finding's title and body."""
+    """Hash of what the renderer owns AND can restate the same way tomorrow.
+
+    `title` and `body`. NOT `volatile` (see `issue_description`): a detector that
+    reads LIVE state to explain a finding re-reads it every run, and a body that
+    moves while the finding does not is exactly the 13-mutations-a-week scar at
+    LAUNCHD_FINDING_IDS above -- a daily rewrite and a daily false "1 updated"
+    Slack line on a fleet where nothing moved (ASK-3678 round-2 review, major).
+    """
     return hashlib.sha256(
         f"{finding['title']}\n{finding['body']}".encode()).hexdigest()[:16]
 
@@ -2978,10 +3295,23 @@ def issue_description(key: str, finding: dict, tail: str = "",
     `tail` is operator-owned content carried through a rewrite. It is NOT hashed:
     `finding_hash` covers the finding's title and body only, so an operator's note
     can never make the body read stale and start a daily mutation.
+
+    `finding["volatile"]` is the OTHER unhashed region, and it is this script's
+    own (ASK-3678 round-2 review, major). A detector may explain a finding with
+    live state it re-reads every run -- the reach audit's blocking paths are the
+    first -- and that state drifts on a day when the finding itself did not move.
+    Hashed, it would restamp the issue and emit a false "1 updated" Slack line
+    daily; omitted, the reader is back to re-running the audit by hand. So it is
+    RENDERED and not hashed: written on create and on any real rewrite, never the
+    cause of one. It carries its own read-time stamp because that is the cost --
+    between rewrites it can be stale, and a stale line that says when it was read
+    is honest where a bare one is not.
     """
+    volatile = finding.get("volatile") or ""
     managed = (f"<!-- kipi-key: {key} -->\n"
                f"<!-- kipi-hash: {finding_hash(finding)} -->\n\n"
-               f"{finding['body']}\n\n"
+               f"{finding['body']}\n"
+               f"{volatile}\n"
                f"Filed by `{filer}`.\n"
                f"{MANAGED_END}")
     return f"{managed}\n\n{tail}" if tail else managed
@@ -3381,6 +3711,49 @@ def advisory_hook_line() -> str:
             f"~/.claude/hooks {c['deny']} deny, {c['advisory']} advisory, {c['retired']} retired")
 
 
+def memory_rule_line() -> str:
+    """One count line for the rule-note backlog (sp-8e2df48e, ASK-6247): memory notes
+    that state a rule, how many have a wired held_by, how many do not. A count, not a
+    detector: it files nothing, so the backlog is visible without a ticket. Runs the
+    read-only --memory-sweep in a child so a crash there cannot stop the run.
+    memory_triage.py runs first (ASK-6627): it is the one writer of the sidecar the
+    sweep reads to stop counting history and superseded notes, and a fresh triage
+    each day keeps new notes judged. A triage failure leaves the old sidecar, which
+    only ever matches notes by their unchanged sha."""
+    try:
+        subprocess.run([sys.executable, str(HERE / "memory_triage.py")],
+                       capture_output=True, text=True, timeout=180, check=False)
+    except Exception:
+        pass
+    try:
+        r = subprocess.run([sys.executable, str(HERE / "capability-claim-lint.py"),
+                            "--memory-sweep", "--json", "--root", str(REPO_ROOT)],
+                           capture_output=True, text=True, timeout=120, check=False)
+        rep = json.loads(r.stdout)
+        rules, unheld = rep["state_a_rule"], len(rep["unheld"])
+        out = rep.get("triaged_out", 0)
+    except Exception as exc:
+        return f"  memory-rules: sweep failed ({type(exc).__name__})"
+    return (f"  memory-rules: {rules} rule notes, {rules - unheld} with wired held_by, "
+            f"{unheld} without, {out} triaged out (history or superseded)")
+
+
+def founder_ruling_line() -> str:
+    """ASK-7149: how many founder-ruling memory notes still sit in ACTIVE-UNENFORCED,
+    read from the sidecar memory_rule_line just refreshed. A count, files nothing:
+    the backlog it counts is worked under ASK-7149, and this line shows it moving."""
+    try:
+        # Review #1241: run --check and keep the retired-note lines, so a retired
+        # note whose project came back shows in the daily output, not discarded.
+        r = subprocess.run([sys.executable, str(HERE / "memory_ruling_select.py"), "--check"],
+                           capture_output=True, text=True, timeout=60, check=False)
+        lines = r.stdout.strip().splitlines()
+        bad = [l.strip() for l in lines[1:] if "retired note does not hold" in l]
+        return "\n".join([f"  {lines[0]}"] + [f"    FAIL {b}" for b in bad])
+    except Exception as exc:
+        return f"  founder-ruling notes: select failed ({type(exc).__name__})"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--apply", action="store_true", help="actually file Linear issues")
@@ -3402,9 +3775,14 @@ def main() -> int:
     for did, n in per_detector.items():
         print(f"  {did}: {n}")
     print(advisory_hook_line())
+    print(memory_rule_line())
+    print(founder_ruling_line())
 
     outcome = file_findings(all_findings, args.apply)
     print(outcome_line(outcome))
+    closed = close_recovered_launchd(args.apply)
+    print(f"  launchd-failing {'closed' if args.apply else '[dry] would close'} on recovery: "
+          f"{closed['closed']} (errors {closed['errors']})")
 
     STATE.parent.mkdir(parents=True, exist_ok=True)
     STATE.write_text(json.dumps(
