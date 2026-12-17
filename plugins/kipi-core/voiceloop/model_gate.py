@@ -43,6 +43,8 @@ import tempfile
 # Both sit at or under half the runaway (1180 / 1679). A "job" is the usage
 # ledger's `job` field (CHIEF_JOB or the caller name, e.g. critic.judge()), not
 # the bot, so one looping caller stops without starving the rest of its bot.
+# why it stays when the fleet cap went: RULE-2026-12-16-KEEPCAP, founder "It should exist. Yes"
+# (ASK-7279). The size may change; None or 0 may not. Pinned by tests/test_per_job_cap_ruling.py.
 PER_JOB_DEFAULT = 400
 # No fleet-wide ceiling by default (RULE-2026-12-04-A, founder: "I never asked for this cap.
 # It doesn't need to exist."). The 800 default starved the reading lanes on 2026-12-04.
@@ -150,8 +152,12 @@ def _ledger_error(job: str, day: str, m: str, exc: Exception) -> dict:
         os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644))
     except OSError:
         return {"admit": admit, "mode": m, "reason": "ledger-error"}
+    # The one alert a day states what the MODE does to the fleet, never what happened to the
+    # job that tripped it: a hand-door call first read "admitting" and the alert budget kept
+    # that line budgeted while every other job was refused (RULE-2026-12-16-LOUDCAP).
+    fleet = "admitting" if m == "report" else "refusing"
     _notify(f"model gate: ledger unusable ({type(exc).__name__}); mode {m}, "
-            f"{'admitting' if admit else 'refusing'} calls until it is fixed")
+            f"{fleet} calls until it is fixed (his own requests are always admitted)")
     return {"admit": admit, "mode": m, "reason": "ledger-error"}
 
 
