@@ -131,6 +131,37 @@ def is_code(path: str) -> bool:
     return path.endswith(CODE_SUFFIXES) and not is_test_path(path)
 
 
+# WHAT kipi-update.sh COPIES INTO AN INSTANCE. Inside an instance a file under these
+# prefixes arrived by sync: the skeleton wrote it, the next sync rewrites it, and
+# counting it as the instance's change made acme product an L over a synced
+# conftest.py and brag an L over a synced capability fragment (ASK-4648, 2026-11-12).
+# `.claude/` is absent on purpose: the sync copies its *.md and settings.json, and
+# neither is code this classifier sizes.
+# A copy of kipi-update.sh's INSTANCE_OWNED_SUBTREES (the sync never touches these, so
+# they are the instance's own code); test_change_size.py parses the bash array and
+# fails on drift, the way test_instance_automation_guard.py does.
+SYNCED_PREFIXES = ("q-system/",)
+# plugins/ is NOT synced wholesale (ASK-4657, review of PR #761): kipi-update.sh
+# rsyncs only the directories managed_plugin_names() finds in the skeleton's plugins/,
+# so an instance's own plugin (consulting's plugins/memory-lifecycle) is its code and a
+# blanket prefix sized a real change as 0 lines. This script runs INSIDE the instance,
+# where the skeleton is absent and the sync writes no manifest, so the list ships WITH
+# the script and is as current as the last sync. test_change_size.py compares it to the
+# skeleton's plugins/*/ and fails on drift, so a new plugin cannot land unlisted.
+SHIPPED_PLUGINS = ("kipi-core", "kipi-design", "kipi-dsse", "kipi-notebooklm", "kipi-ops", "prd-os")
+INSTANCE_OWNED_SUBTREES = ("my-project", "canonical", "memory", "output", "research",
+                           ".q-system/data", ".q-system/agent-pipeline/bus")
+
+
+def is_synced(path: str) -> bool:
+    if path.startswith("plugins/"):
+        return path.split("/")[1] in SHIPPED_PLUGINS
+    if not path.startswith(SYNCED_PREFIXES):
+        return False
+    rest = path[len("q-system/"):] if path.startswith("q-system/") else ""
+    return not any(rest == o or rest.startswith(o + "/") for o in INSTANCE_OWNED_SUBTREES)
+
+
 def machinery_reason(path: str) -> str | None:
     name = Path(path).name
     if path in FULL_RUN_PATHS or path.startswith(FULL_RUN_PREFIXES):
@@ -153,8 +184,78 @@ def names(path: str) -> list[str]:
     return out
 
 
+def mention_matcher(path: str):
+    """text -> does it name `path`. Built ONCE per path (ASK-4648 2c): plan() asks the
+    same path of every declared test, and rebuilding names() and the pattern per test
+    was 581,765 builds on a large instance repo.
+
+    SUBSTRING FIRST. The regex needs the literal name, so a name that is not a
+    substring cannot match: `in` runs at memchr speed and leaves ~2,300 real searches
+    of 581,765. Measured 2026-11-12 on a large instance repo: 1750 paths x 379 tests
+    over 6.4 MB of test text, 212 of 229 seconds in the regex; reading every file took
+    0.9. The answer is the same for every input; only the cost moved."""
+    pats = [(n, re.compile(r"(?<![\w.-])" + re.escape(n) + r"(?![\w-]|\.\w)")) for n in names(path)]
+    return lambda text: any(n in text and rx.search(text) for n, rx in pats)
+
+
+_RUN_RE = re.compile(r"[\w.-]+")
+
+
+def mention_index(texts: dict[str, str]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    r"""({name: texts where `mentions` is true}, {name: texts where `mentions_dir` is
+    true}) for every name made only of [\w.-], built in ONE pass per text.
+
+    Why an index and not a faster scan (ASK-4648 2c): even the memchr prefilter was
+    ~3s of the 4s left on a large instance repo, because it scans 6.4 MB per name. The
+    `mentions` pattern pins a name between (?<![\w.-]) and (?![\w-]|\.\w), so a hit
+    always STARTS a maximal run of [\w.-] characters. Then, with R that run:
+      * R == name                               (next char is outside the class), or
+      * R[len(name)] == "." and the char after it is not \w  (R ends, or ".", or "-").
+    `mentions_dir` ends on (?![\w.-]), so it is R == name alone.
+    A name holding a character outside [\w.-] has no run to look up; callers keep the
+    regex for those. test_change_size.py pins this index against the regexes."""
+    named, dirs = {}, {}
+    for path, text in texts.items():
+        for run in set(_RUN_RE.findall(text)):
+            named.setdefault(run, set()).add(path)
+            dirs.setdefault(run, set()).add(path)
+            for k in range(1, len(run)):
+                if run[k] == "." and (k + 1 == len(run) or run[k + 1] in ".-"):
+                    named.setdefault(run[:k], set()).add(path)
+    return named, dirs
+
+
+def _clean(name: str) -> bool:
+    return _RUN_RE.fullmatch(name) is not None
+
+
+def tests_mentioning(path: str, declared: dict[str, str], index) -> set[str]:
+    """Same set as {t for t, text in declared.items() if mentions(text, path)}."""
+    out, slow = set(), []
+    for n in names(path):
+        if _clean(n):
+            out |= index[0].get(n, set())
+        else:
+            slow.append(n)
+    if slow:
+        m = mention_matcher(path)
+        out |= {t for t, text in declared.items() if m(text)}
+    return out
+
+
+def tests_mentioning_dirs(dirs: list[str], declared: dict[str, str], index) -> set[str]:
+    """Same set as {t for t, text in declared.items() if any(mentions_dir(text, d) for d in dirs)}."""
+    out = set()
+    for d in dirs:
+        if _clean(d):
+            out |= index[1].get(d, set())
+        else:
+            out |= {t for t, text in declared.items() if mentions_dir(text, d)}
+    return out
+
+
 def mentions(text: str, path: str) -> bool:
-    return any(re.search(r"(?<![\w.-])" + re.escape(n) + r"(?![\w-]|\.\w)", text) for n in names(path))
+    return mention_matcher(path)(text)
 
 
 # Directory names too generic to identify an owner. `fixtures/` names every
@@ -293,7 +394,10 @@ def owning_dirs(path: str) -> list[str]:
 
 
 def mentions_dir(text: str, name: str) -> bool:
-    return re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])", text) is not None
+    # Substring first, same reason as mention_matcher (ASK-4648 2c): 21,179 of these
+    # searches cost 4.3s on a large instance repo, and a name that is not in the text
+    # cannot match the regex.
+    return name in text and re.search(r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])", text) is not None
 
 
 def executable_text(text: str) -> str:
@@ -351,7 +455,7 @@ def dependents(path: str, index: tuple[dict, dict]) -> list[str]:
     return sorted(c for c in files_naming(path, index) if c != path)
 
 
-def third_party_imports(diff_text: str, local_stems: set[str]) -> list[str]:
+def third_party_imports(diff_text: str, local_stems: set[str], own=lambda p: True) -> list[str]:
     """New imports in APP code only. A test file importing pytest is not a new
     dependency of the product: CI already installs it, and 9 of the last 40
     commits on main were called L for exactly that before this was scoped."""
@@ -362,7 +466,8 @@ def third_party_imports(diff_text: str, local_stems: set[str]) -> list[str]:
         if f:
             current = f.group(1)
             continue
-        if line.startswith("+++") or is_test_path(current):
+        # A synced file's imports are the skeleton's, not this instance's (codex, PR #761).
+        if line.startswith("+++") or is_test_path(current) or not own(current):
             continue
         m, f2 = _IMPORT_LINE_RE.match(line), _FROM_LINE_RE.match(line)
         mods = [part.split()[0].split(".")[0] for part in m.group(1).split(",")] if m else []
@@ -377,16 +482,22 @@ def third_party_imports(diff_text: str, local_stems: set[str]) -> list[str]:
 def plan(changed: list[tuple[str, int]], declared: dict[str, str], code_texts: dict[str, str],
          diff_text: str = "", local_stems: set[str] | None = None,
          fragments: dict[str, str] | None = None,
-         covers: dict[str, list[str]] | None = None) -> dict:
+         covers: dict[str, list[str]] | None = None, skeleton: bool = True) -> dict:
     """PURE. changed = [(path, changed_line_count)] (both sides of a rename listed);
     declared = {declared test path: its text}; code_texts = {non-test code path:
     its text}, used for the one-hop dependents; covers = {declared test path: the
-    path globs its fragment says it covers}. Returns the whole verdict."""
+    path globs its fragment says it covers}. Returns the whole verdict.
+
+    skeleton=False means the repo is an INSTANCE: a path the sync owns is not the
+    instance's change, so it is neither machinery nor app lines. A hand-edit of such
+    a file inside an instance is ignored too, on purpose: the next sync overwrites it,
+    and the diff cannot tell it from the sync commit itself."""
     reasons, escalators, selected = [], [], set()
-    app_lines = sum(n for p, n in changed if is_code(p))
+    own = (lambda p: not is_synced(p)) if not skeleton else (lambda p: True)
+    app_lines = sum(n for p, n in changed if is_code(p) and own(p))
 
     for path, _ in changed:
-        why = machinery_reason(path)
+        why = machinery_reason(path) if own(path) else None
         if why:
             escalators.append(why)
         if path in (fragments or {}):
@@ -397,7 +508,7 @@ def plan(changed: list[tuple[str, int]], declared: dict[str, str], code_texts: d
         if path in declared:
             selected.add(path)
 
-    for mod in third_party_imports(diff_text, local_stems or set()):
+    for mod in third_party_imports(diff_text, local_stems or set(), own):
         escalators.append(f"new third-party import: {mod}")
 
     # A SCANNER ALWAYS RUNS, UNLESS IT HAS SAID WHAT IT COVERS (ASK-1918). It
@@ -417,6 +528,7 @@ def plan(changed: list[tuple[str, int]], declared: dict[str, str], code_texts: d
     always = {t for t in scanners if t not in declared_covers}
     live = name_index({c: executable_text(text) for c, text in code_texts.items()}) if code_texts else ({}, {})
     test_index = name_index(declared) if declared else ({}, {})
+    mention_idx = mention_index(declared)
 
     # A DECLARED COVERAGE GLOB SELECTS (ASK-1918), and only for a test that
     # actually scans. `covers` may take a test OFF the always-run floor; it may
@@ -435,7 +547,7 @@ def plan(changed: list[tuple[str, int]], declared: dict[str, str], code_texts: d
     for path, _ in changed:
         if path in declared or path in (fragments or {}) or machinery_reason(path):
             continue        # handled above: a test runs itself, a fragment runs its test
-        direct = {t for t, text in declared.items() if mentions(text, path)}
+        direct = tests_mentioning(path, declared, mention_idx)
         # NO PATTERN PARSER HERE, ON PURPOSE. A test that ENUMERATES its inputs
         # never names them (codex, PR #377 round 1, major 2: test-install-jobs-
         # coverage.py globs `com.kipi.*.plist`). Round 1 answered that by reading
@@ -458,8 +570,7 @@ def plan(changed: list[tuple[str, int]], declared: dict[str, str], code_texts: d
             # file it matched `.claude/rules/x.md` against every test that says
             # "rules", which is most of them.
             if is_test_path(path):
-                direct |= {t for t, text in declared.items()
-                           if any(mentions_dir(text, d) for d in owning_dirs(path))}
+                direct |= tests_mentioning_dirs(owning_dirs(path), declared, mention_idx)
             # AND WHEN NOTHING NAMES IT, NOTHING EXTRA RUNS. Round 1 escalated to
             # the full suite here. Measured against the last 80 commits of main it
             # fired on 34, and what it fired on was mostly test files CI runs in
@@ -590,7 +701,9 @@ def plan_for_repo(root: Path, base: str, head: str = "HEAD") -> dict:
     changed, diff_text = read_changed(root, base, head)
     code_texts, stems = read_code(root)
     declared, fragments, covers = read_declared(root)
-    return plan(changed, declared, code_texts, diff_text, stems, fragments, covers)
+    # Same test as instance-automation-guard.py: the skeleton has the registry at its root.
+    skeleton = (root / "instance-registry.json").exists()
+    return plan(changed, declared, code_texts, diff_text, stems, fragments, covers, skeleton)
 
 
 def main(argv=None) -> int:

@@ -65,6 +65,8 @@ from pathlib import Path
 # settings, no tools unless declared). RCA 2026-10-06 root cause #3.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lean_call  # noqa: E402
+# Billed to a fleet API key through the one metered door (ASK-4311).
+import fleet_door  # noqa: E402
 from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
@@ -115,6 +117,17 @@ def is_alert_ticket(description: str) -> bool:
     """ONE definition of "alert-to-linear.py filed this", used by the selector and
     by the reporting count. Two substring tests in two places is how they drift."""
     return bool(ALERT_FINGERPRINT_RE.search(description or ""))
+
+# K9 (ASK-4410, PR #734 review major 2): a SPILLOVER ticket is the one alert shape
+# that is dispatch work once it has a DoR (RULE-2026-11-09-B part 3), so this job
+# drafts onto it. The form is what spillover-linear-check.py message_for writes;
+# linear-worker.sh is_fleet_alert holds the same text and test_spillover_dispatch.py
+# pins all three together. Without a writer the worker exemption fired on nothing.
+SPILLOVER_FORM = " | resolve with prd_runner spillover resolve "
+
+
+def is_spillover_ticket(description: str) -> bool:
+    return is_alert_ticket(description) and SPILLOVER_FORM in (description or "")
 
 # The single founder-ping channel (.claude/rules/founder-notifications.md).
 # Used ONLY when the report itself could not reach the board -- an open Linear
@@ -197,6 +210,12 @@ CLAUDE_FALLBACKS = (
 # Statuses worth drafting for. A Done/Canceled issue needs no DoR, and drafting
 # onto one would be pure noise on a permanent object.
 DRAFTABLE_STATE_TYPES = ("backlog", "unstarted")
+# PLUS a started issue nobody is working (ASK-3825, RULE-2026-11-06-B). A run that
+# failed or parked left its ticket In Progress and this job read Backlog only, so
+# a needs-scope refusal on a started ticket was never redrafted. Which started
+# issue counts is linear-sync.py started_hold_reason, the SAME rule the worker
+# picker uses, decided once per run in fetch_draftable and passed in as
+# `started_ok`; selection_mode stays pure and reads no network.
 
 # The worker's refusal label. This is the redrive input: the issue is selected
 # BECAUSE it carries this, not excluded because it already has a DoR.
@@ -238,6 +257,18 @@ TERMINAL_NOTE = f"""> **Redraft cap reached ({REDRAFT_CAP} of {REDRAFT_CAP}). Th
 > To put it back in the loop: delete the `<!-- kipi-dor: ... -->` line above. The
 > counter resets and the next nightly run redrafts it again."""
 
+# THE FILES BULLET IS A MACHINE INPUT, NOT PROSE (ASK-7125). kipi-dispatch.sh asks
+# parallel_eligibility.py whether a second lane may start, and that module's whole
+# input is this one line: every space/comma/backtick word has to read as a
+# repo-relative path or glob, or the ticket runs alone. One wording, shared by the
+# first draft and the redraft, so the two cannot drift apart. files_line_problem()
+# is the enforcement half -- a prompt alone is not enforcement in this repo.
+FILES_RULE = """the explicit paths you'd expect to touch, comma-separated on ONE
+  line, each REPO-RELATIVE (`q-system/.q-system/scripts/foo.py`, never `~/x`, never
+  `/Users/...`, never a bare URL). Nothing else on that line: no prose, no "and its
+  tests", no parentheses. If the paths are genuinely unknown, write exactly
+  "unknown - needs a recon pass" rather than inventing them."""
+
 PROMPT = """You are writing a Definition of Ready for one Linear issue in a software fleet.
 
 Repo/project: {project}
@@ -252,8 +283,7 @@ Write ONLY the body of a "Definition of Ready" section. No preamble, no heading,
 code fences. Use exactly these five bullets, in this order:
 
 - **Outcome:** one sentence, what is true when this is done, in plain terms.
-- **Files:** the explicit paths you'd expect to touch. If genuinely unknown, say
-  "unknown - needs a recon pass" rather than inventing paths.
+- **Files:** {files_rule}
 - **Check:** the command that proves it works, or that currently fails. Runnable.
   If none exists, say what would have to be written.
 - **Blast radius:** does this propagate to other repos via `kipi update`? Is it
@@ -294,8 +324,7 @@ Write ONLY the body of the section. No preamble, no heading, no code fences. Use
 exactly these five bullets, in this order:
 
 - **Outcome:** one sentence, what is true when this is done, in plain terms.
-- **Files:** the explicit paths you'd expect to touch. If genuinely unknown, say
-  "unknown - needs a recon pass" rather than inventing paths.
+- **Files:** {files_rule}
 - **Check:** the command that proves it works, or that currently fails. Runnable.
   If none exists, say what would have to be written.
 - **Blast radius:** does this propagate to other repos via `kipi update`? Is it
@@ -320,6 +349,44 @@ def _linear():
     return mod
 
 
+HEARTBEAT_JOB = "linear-dor"
+
+
+LAUNCHD_LABEL = "com.kipi.linear-dor"
+
+
+def _label_paused() -> bool:
+    """Is this job recorded in ~/.config/kipi/launchd-paused.txt? (ASK-592)
+
+    Read through heartbeat.paused_labels, the fleet's one reader of that ledger.
+    Scar: with the fleet key paused for credit (ASK-6687), every run reopened the
+    run-failure issue (ASK-278) with the same door refusal. Any load failure reads
+    as not paused, so a broken reader leaves the report loud.
+    """
+    try:
+        spec = importlib.util.spec_from_file_location("heartbeat_paused", HERE / "heartbeat.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return LAUNCHD_LABEL in mod.paused_labels()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def heartbeat(n_in: int, n_done: int, queue=None, error=None) -> None:
+    """One heartbeat row for this run (ASK-3947). Only main() under --heartbeat calls it.
+
+    OPT-IN BY FLAG, NOT BY --apply. test-linear-dor-failure-reporting.py runs main()
+    with --apply in-process under the real HOME, so keying this on --apply would make
+    that test write the live ledger and publish a live repo variable. Only the plist
+    passes --heartbeat. heartbeat.emit never raises: a heartbeat must not cost the run.
+    """
+    spec = importlib.util.spec_from_file_location("heartbeat", HERE / "heartbeat.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    res = mod.emit(HEARTBEAT_JOB, n_in, n_done, queue=queue, error=error)
+    print(f"  heartbeat: in {n_in}, done {n_done}, {res['published']}")
+
+
 # `labels` is new (needs-scope-redrive). Before it this query selected no labels
 # at all, so a label-driven selection was not merely unimplemented, it had no data
 # to run on. The IDs come with the names because the write needs the id of the one
@@ -331,7 +398,7 @@ def _linear():
 # set therefore had to be replaced. That was false; removedLabelIds exists and is
 # what this script sends. See needs_scope_label_ids().
 ISSUES_Q = """query($t:ID!,$a:String){issues(filter:{team:{id:{eq:$t}}},first:250,after:$a){
-  nodes{id identifier title description project{name} state{name type}
+  nodes{id identifier title description project{name} state{name type} startedAt
         labels{nodes{id name}}}
   pageInfo{hasNextPage endCursor}}}"""
 
@@ -543,7 +610,7 @@ def strip_owned_marker(before: str) -> str:
     return "\n".join(lines[:-1] + ([last] if last.strip() else [])).rstrip()
 
 
-def selection_mode(issue: dict) -> str | None:
+def selection_mode(issue: dict, started_ok: frozenset = frozenset()) -> str | None:
     """"redraft" | "terminal" | "draft" | None -- THE selection predicate.
 
     ORDER IS THE WHOLE FIX. The needs-scope branch sits ABOVE the has-a-DoR
@@ -552,7 +619,9 @@ def selection_mode(issue: dict) -> str | None:
     the exact bug while looking like it had been fixed, which is why the paired
     test asserts on an issue carrying BOTH the heading and the label.
     """
-    if (issue.get("state") or {}).get("type") not in DRAFTABLE_STATE_TYPES:
+    state_type = (issue.get("state") or {}).get("type")
+    if state_type not in DRAFTABLE_STATE_TYPES and not (
+            state_type == "started" and issue.get("identifier") in started_ok):
         return None
     desc = issue.get("description") or ""
     # This job's own failure record. Drafting onto it burns a bounded nightly
@@ -569,7 +638,7 @@ def selection_mode(issue: dict) -> str | None:
     # board 2026-08-15: 81 open alert tickets, 19 already drafted onto, and all 19
     # sat in the permanently-UNREACHABLE bucket. This drip is what converted them,
     # at the rate of one batch a night, out of the remaining 62.
-    if is_alert_ticket(desc):
+    if is_alert_ticket(desc) and not is_spillover_ticket(desc):
         return None
 
     # AN UNROUTABLE ISSUE MUST NOT BE PROMOTED (ASK-839, the second question the
@@ -601,10 +670,42 @@ def selection_mode(issue: dict) -> str | None:
     return "draft"
 
 
-def needs_dor(issue: dict) -> bool:
+def needs_dor(issue: dict, started_ok: frozenset = frozenset()) -> bool:
     """Kept as the boolean face of selection_mode: this job's other test file
     (test-linear-dor-failure-reporting.py) asserts on it directly."""
-    return selection_mode(issue) is not None
+    return selection_mode(issue, started_ok) is not None
+
+
+def admitted_started(issue: dict) -> frozenset:
+    """A started issue fetch_draftable admitted keeps that admission downstream.
+
+    prioritise() and apply_write() re-classify issues this job already selected.
+    Without this, a started needs-scope issue would be ranked a first draft and a
+    skipped write would report it as no longer pending.
+    """
+    if (issue.get("state") or {}).get("type") == "started":
+        return frozenset({issue.get("identifier")})
+    return frozenset()
+
+
+def started_abandoned_ids(ls, issues: list, now=None) -> frozenset:
+    """Started issues this job would draft, that ls.started_hold_reason releases.
+
+    Only issues that pass every OTHER selection rule are asked, because the rule
+    may read Linear once per issue. The claims and the attempts ledger come from
+    KIPI_STATE_DIR, the same seam the worker uses, so a suite never reads live state.
+    """
+    now = now or datetime.now(timezone.utc)
+    state_dir = os.environ.get("KIPI_STATE_DIR") or str(Path.home() / ".config" / "kipi")
+    out = set()
+    for i in issues:
+        if (i.get("state") or {}).get("type") != "started":
+            continue
+        if selection_mode(i, admitted_started(i)) is None:
+            continue
+        if ls.started_hold_reason(i, now, state_dir) == "":
+            out.add(i.get("identifier"))
+    return frozenset(out)
 
 
 def notify(message: str) -> bool:
@@ -671,14 +772,70 @@ def claude_binary() -> str | None:
     return None
 
 
-def _subscription_env():
-    """os.environ without ANTHROPIC_API_KEY, for the headless `claude` call.
+# A RUNNER REFUSAL IS THE MACHINE'S, AND IT IS NAMED (ASK-278). On 2026-11-07 the
+# failure read "claude exited rc=1 with 63 chars of output", and the 63 chars were
+# "You've hit your weekly limit · resets 6am (America/Los_Angeles)". Two diagnoses
+# guessed the login from the length, and the job kept spending a call per queued
+# issue against a limit that refuses them all. The classifier is env-failure-lib.sh,
+# the fleet's ONE answer to "whose failure is this" (ASK-873): is_environmental
+# passes only when EVERY spoken line is a machine refusal. Anything else stays a
+# length.
+#
+# WHAT REACHES LINEAR DEPENDS ON THE EXIT (ASK-3980, PR #637 round 2). A failed
+# exit is the CLI speaking, so its whole line is kept, reset clause and all. A
+# successful exit is read too, because the measured outage exits 0 (ASK-873), but
+# its bytes are model-reachable: the prompt carries the issue body verbatim. So on
+# rc 0 only the marker, from a closed vocabulary, is kept, and nothing an issue
+# could have steered reaches the permanent failure issue (ASK-204).
+RUNNER_REFUSED = "runner refused: "
+ENV_LIB = HERE / "env-failure-lib.sh"
+CLASSIFIER_MISSING = " (refusal classifier missing: env-failure-lib.sh)"
 
-    Subscription only, never the billed API (founder, 2026-09-28): claude
-    prefers the key over the subscription login, so an inherited key turns the
-    call into metered spend. Pinned by test-subscription-only.sh (ASK-2176).
+
+def runner_refusal(text: str, success: bool = False) -> tuple:
+    """(filed, local) when the MACHINE refused, else ("", "").
+
+    `filed` goes on the permanent Linear record: the CLI's line on a failed exit,
+    the marker only (with a note) on a successful one. `local` is always the whole
+    line, for this Mac's own log, so the reset clause is never lost (PR #640 r1).
+
+    Popen, not subprocess.run: the classifier must never be mistaken for the
+    model call. The failure-reporting test stands in for claude at the fleet door
+    (fleet_door.run) since ASK-4311, and replaced subprocess.run before that.
     """
-    return {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+    if not text:
+        return "", ""
+    if not ENV_LIB.is_file():
+        # Said, not silent: without the lib every refusal reads as a length again,
+        # which is the wrong-cause string this whole path exists to remove.
+        print(f"  dor-drafter: {ENV_LIB} is missing, so a runner refusal cannot be named",
+              file=sys.stderr)
+        return "", ""
+    try:
+        proc = subprocess.Popen(
+            ["bash", "-c", '. "$1" && is_environmental "$2" && environmental_reason "$2" '
+             '&& printf "\\n" && environmental_marker "$2"',
+             "_", str(ENV_LIB), text[:4000]],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True)
+        out, _ = proc.communicate(timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+    lines = (out or "").strip().splitlines()
+    if proc.returncode != 0 or not lines:
+        return "", ""
+    local = lines[0][:160]
+    if success:
+        marker = (lines[-1] if len(lines) > 1 else "")[:120] or "a machine refusal"
+        return marker + " (read on a successful exit; the rest of the line is not copied)", local
+    return local, local
+
+
+#: The drafter is unattended fleet work (com.kipi.linear-dor at 03:00, and
+#: cap-ladder's re-scope rung), so every draft bills a fleet API key through the
+#: one metered door rather than the founder's plan (ASK-4311). It never falls
+#: back to the plan: a refused door is a runner refusal (see draft_one), so the
+#: batch stops and the failure issue gets fleet_door.REFUSED.
+DOOR_ACTOR = "dor-drafter"
 
 
 def draft_one(issue: dict, timeout: int, prompt: str | None = None) -> tuple:
@@ -702,6 +859,7 @@ def draft_one(issue: dict, timeout: int, prompt: str | None = None) -> tuple:
         return None, reason
     if prompt is None:
         prompt = PROMPT.format(
+            files_rule=FILES_RULE,
             project=(issue.get("project") or {}).get("name") or "unassigned",
             title=issue.get("title") or "",
             description=(issue.get("description") or "(empty)")[:4000],
@@ -735,15 +893,40 @@ def draft_one(issue: dict, timeout: int, prompt: str | None = None) -> tuple:
             # is general: a merged fix is not a deployed one here.
             [binary, "-p", prompt],
             capture_output=True, text=True, timeout=timeout,
-            stdin=subprocess.DEVNULL, env=_subscription_env(),
+            stdin=subprocess.DEVNULL, runner=fleet_door.runner(DOOR_ACTOR),
+            job="dor-drafting",  # the model is the routing table's row (ASK-4013)
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         reason = f"claude call failed ({type(exc).__name__} after {timeout}s)"
         print(f"  {issue['identifier']}: {reason}", file=sys.stderr)
         return None, reason
+    # A REFUSED KEY DOOR IS A RUNNER REFUSAL (ASK-4311, PR #736 review round 1). No
+    # key, a paused fleet or a spent credit refuses every issue behind this one the
+    # same way, so it takes the runner-refusal exit: the batch stops, and the
+    # permanent failure issue gets fleet_door.REFUSED, a closed marker, never "claude
+    # exited rc=4 with 0 chars of output" once per queued issue.
+    if fleet_door.door_refused(res):
+        print(f"  {issue['identifier']}: {RUNNER_REFUSED}{fleet_door.REFUSED}", file=sys.stderr)
+        return None, RUNNER_REFUSED + fleet_door.REFUSED
     out = (res.stdout or "").strip()
+    # READ FOR A REFUSAL ON EVERY EXIT CODE, BEFORE THE LENGTH CHECK (PR #637 round 1).
+    # The measured shape of this outage EXITS 0 (ASK-873: on 2026-08-15 every
+    # `claude -p` printed the weekly-limit line and succeeded), and at 63 chars it
+    # also passes the length check, so it reached the draft validator and blamed
+    # each issue for a malformed draft. linear-worker.sh and pr-review-agent.sh read
+    # the success branch for the same reason. A real draft cannot match:
+    # is_environmental refuses any output with one line that is not a machine marker.
+    filed, local = runner_refusal(out + "\n" + (res.stderr or ""), success=res.returncode == 0)
+    if filed:
+        # The local log (linear-dor.err, this Mac only) keeps the CLI's whole line,
+        # reset clause included; only `filed` reaches Linear (PR #640 round 1).
+        print(f"  {issue['identifier']}: {RUNNER_REFUSED}{local}", file=sys.stderr)
+        return None, RUNNER_REFUSED + filed
+    # A missing classifier is named on EVERY failure reason, rc 0 included: the
+    # measured outage exits 0 with 63 chars and lands on the draft check below.
+    missing = CLASSIFIER_MISSING if not ENV_LIB.is_file() else ""
     if res.returncode != 0 or len(out) < 60:
-        reason = f"claude exited rc={res.returncode} with {len(out)} chars of output"
+        reason = f"claude exited rc={res.returncode} with {len(out)} chars of output{missing}"
         print(f"  {issue['identifier']}: {reason}", file=sys.stderr)
         return None, reason
     # Strip any stray fencing the model added despite instructions.
@@ -756,10 +939,98 @@ def draft_one(issue: dict, timeout: int, prompt: str | None = None) -> tuple:
     if start:
         out = out[start.start():].strip()
     if "**Energy:**" not in out:
-        reason = f"draft had no Energy/Time line ({len(out)} chars), not written"
+        reason = f"draft had no Energy/Time line ({len(out)} chars), not written{missing}"
+        print(f"  {issue['identifier']}: {reason}", file=sys.stderr)
+        return None, reason
+    # The Files line is the dispatcher's whole input for a parallel lane, so a draft
+    # whose Files line the gate cannot read is not ready (ASK-7125). Checked against
+    # parallel_eligibility itself, so the drafter cannot accept a shape the gate will
+    # reject. An explicit "unknown" still passes; see files_line_problem.
+    files_bad = files_line_problem(out)
+    if files_bad:
+        reason = files_bad + ", not written" + missing
         print(f"  {issue['identifier']}: {reason}", file=sys.stderr)
         return None, reason
     return out, ""
+
+
+def _parallel_gate():
+    """parallel_eligibility.py beside this file: the ONE reader of a DoR Files line.
+
+    Imported, never reimplemented (ASK-7125). The dispatcher asks that module
+    whether two picks touch disjoint files; if the drafter judged its own Files
+    line by a second parser, the drafter could accept a line the dispatcher still
+    cannot read and every test on both sides would stay green. That is the
+    `derivation-split` trigger in fable-escalation.md, so there is one derivation.
+    """
+    import importlib.util as _ilu
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "parallel_eligibility.py")
+    spec = _ilu.spec_from_file_location("kipi_parallel_eligibility", path)
+    mod = _ilu.module_from_spec(spec)
+    # Registered before exec_module: @dataclass resolves its own module from
+    # sys.modules on 3.14 and raises AttributeError when it is absent.
+    sys.modules["kipi_parallel_eligibility"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def files_line_problem(body: str) -> str:
+    """'' when the drafted DoR declares paths the parallel gate can read.
+
+    Returns the reason otherwise, naming the offending span, because this string
+    becomes the line report_failures puts on the Linear issue and "malformed" tells
+    the next reader a count and never a cause.
+
+    MEASURED 2026-12-15 against the live ASK board: 1 of 81 open owner:sana issues
+    had a Files line parallel_eligibility.dor_files() could read, so every busy-repo
+    pick came out sequential and RULE-2026-12-15-PARALLEL never fired. 24 of them
+    DID name their paths, under a label the parser cannot see (`**Allowed files**`,
+    `**Files.**` with a period, an unbolded `* Files:`). The paths were there and the
+    gate could not read them.
+
+    AN EXPLICIT UNKNOWN PASSES, ON PURPOSE. "unknown - needs a recon pass" is the
+    answer the prompt itself sanctions, and exec_shape_reason's docstring already
+    records what refusing it costs: the ticket is re-queued every night, one model
+    call per run, forever, because its missing step is the worker's recon and no
+    rewrite of the DoR can supply it. Such a ticket runs alone, which is the
+    fail-closed side of the gate and not a defect.
+    """
+    pe = _parallel_gate()
+    files, note = pe.dor_files(f"{DOR_HEADING}\n\n{body.strip()}\n")
+    if files is not None:
+        return ""
+    if note == "DoR Files line says unknown":
+        return ""
+    return f"draft Files line unreadable by the parallel gate: {note}"
+
+
+def _exec_gate():
+    """exec_ticket_gate.py beside this file: the one owner of RULE-2026-12-11-EXECTICKET."""
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location(
+        "exec_ticket_gate", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "exec_ticket_gate.py"))
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def exec_shape_reason(title: str, dor: str) -> str:
+    """'' unless the ticket is a plan ticket; then why its DoR is not written.
+
+    ASK-6861: a DoR is what turns a ticket worker-ready, so it is the last place
+    a plan ticket can be stopped before the worker spends a run on it. Only the
+    PLAN shape refuses here. A DoR that says "Files: unknown, needs recon" (real:
+    ASK-5432's) would be refused every night and re-queued, one model call per
+    run for nothing; its missing code path is the worker's recon, and the sweep
+    (exec-ticket-sweep.py) counts it.
+    """
+    v = _exec_gate().check(title, dor)
+    if not v["plan"]:
+        return ""
+    return "draft not written, a plan ticket: " + "; ".join(r for r in v["reasons"]
+                                                             if r.startswith("plan"))
 
 
 def fetch_draftable(ls, team_id: str) -> list:
@@ -791,7 +1062,8 @@ def fetch_draftable(ls, team_id: str) -> list:
         print(f"dor-drafter: {len(unrouted)} issue(s) NOT drafted -- no project, "
               f"so no checkout could ever be routed one: {shown}{more}")
 
-    return [i for i in issues if needs_dor(i)]
+    started_ok = started_abandoned_ids(ls, issues)
+    return [i for i in issues if needs_dor(i, started_ok)]
 
 
 # Redrafts and terminals sort ahead of first drafts. NOT cosmetic ordering: the
@@ -815,7 +1087,7 @@ def prioritise(issues: list) -> list:
     exactly that). Anything unclassifiable is a first draft, the behaviour every
     issue in the batch had before modes existed.
     """
-    paired = [(selection_mode(i) or "draft", i) for i in issues]
+    paired = [(selection_mode(i, admitted_started(i)) or "draft", i) for i in issues]
     return sorted(paired, key=lambda pair: MODE_RANK.get(pair[0], 9))
 
 
@@ -1034,7 +1306,7 @@ def apply_write(ls, issue: dict, mode: str, body: str,
             return Skipped(
                 "it changed while this attempt was drafting "
                 "(rival redraft, label change, or a hand edit)",
-                selection_mode(fresh) is not None)
+                selection_mode(fresh, admitted_started(issue)) is not None)
         # Description and label drop go in ONE mutation on purpose. As two calls,
         # a failure between them leaves a rewritten DoR still wearing needs-scope:
         # the picker keeps ignoring it and the next night spends another capped
@@ -1053,7 +1325,7 @@ def apply_write(ls, issue: dict, mode: str, body: str,
         # already refused it REDRAFT_CAP times.
         if moved_since_selection(selected, fresh):
             return Skipped("it changed while this run was working",
-                           selection_mode(fresh) is not None)
+                           selection_mode(fresh, admitted_started(issue)) is not None)
         # dor_section, NOT existing_dor: this value is WRITTEN BACK, so the
         # prompt's character budget must not touch it.
         payload = {"description": rebuild_description(
@@ -1065,7 +1337,7 @@ def apply_write(ls, issue: dict, mode: str, body: str,
         if has_dor_section(fresh_desc):
             return Skipped("it gained a Definition of Ready while this "
                            "attempt was drafting",
-                           selection_mode(fresh) is not None)
+                           selection_mode(fresh, admitted_started(issue)) is not None)
         payload = {"description": fresh_desc.rstrip() + f"\n\n{DOR_HEADING}\n\n{body}\n"}
 
     update_issue(ls, issue, payload)
@@ -1123,7 +1395,7 @@ def _reopen(ls, team_id: str, linear_id: str) -> bool:
 def report_failures(ls, failures: list, carried: int = 0) -> str:
     """Put the failures onto ONE permanent Linear issue, and keep it OPEN.
 
-    Returns "none" | "created" | "commented" | "reopened" | "reopen-failed"
+    Returns "none" | "paused" | "created" | "commented" | "reopened" | "reopen-failed"
     | "unreachable". `carried` is how many of `failures` came from an earlier run
     that could not file them, so the report can say when they actually happened.
 
@@ -1133,6 +1405,13 @@ def report_failures(ls, failures: list, carried: int = 0) -> str:
     """
     if not failures:
         return "none"
+    # Paused on purpose: no create, comment or reopen, and nothing carried to the
+    # next run (the caller only carries "unreachable"). A run of a paused job is a
+    # manual one; its failures print to stdout and stop there (ASK-592).
+    if _label_paused():
+        print(f"  {len(failures)} failure(s) not filed: {LAUNCHD_LABEL} is paused on "
+              "purpose (~/.config/kipi/launchd-paused.txt)")
+        return "paused"
 
     detail = "\n".join(f"- {f}" for f in failures)
     header = f"Run {_now()} — {len(failures)} failure(s)"
@@ -1171,6 +1450,9 @@ def report_failures(ls, failures: list, carried: int = 0) -> str:
             ),
             "teamId": team_id,
         }
+        payload["description"] = _exec_gate().ensure(
+            payload["title"], payload["description"], defect=True,
+            check_hint="the next com.kipi.linear-dor run (linear-dor-drafter.py) reports 0 failed.")
         if project:
             payload["projectId"] = project["id"]
         node = (ls.graphql(ls.ISSUE_CREATE, {"input": payload})
@@ -1218,7 +1500,14 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=5, help="issues per run (default 5)")
     ap.add_argument("--apply", action="store_true", help="write to Linear")
     ap.add_argument("--project", help="only this project")
+    # ONE NAMED ISSUE (ASK-3824). cap-ladder.py rung 3 re-scopes a capped ticket
+    # through this job in the same run that labels it needs-scope, so the ticket
+    # is never pickable without a fresh spec and an open PR. Selection rules are
+    # unchanged: the issue must still pass selection_mode.
+    ap.add_argument("--issue", help="only this issue identifier, e.g. ASK-3824")
     ap.add_argument("--timeout", type=int, default=300, help="seconds per claude call")
+    ap.add_argument("--heartbeat", action="store_true",
+                    help="report in/done to heartbeat.py (the launchd plist passes this)")
     args = ap.parse_args()
 
     ls = _linear()
@@ -1244,12 +1533,17 @@ def main() -> int:
                    f"{START_UNREACHABLE_REPING_NIGHTS} nights if it stays down.")
         print(f"dor-drafter: SKIPPED, Linear unreachable at start "
               f"(night {nights}); {len(held)} failure(s) still held")
+        if args.heartbeat:
+            heartbeat(0, 0, error="linear-unreachable")
         return 0
 
     todo = fetch_draftable(ls, tid)
     if args.project:
         todo = [i for i in todo
                 if ((i.get("project") or {}).get("name") or "") == args.project]
+
+    if args.issue:
+        todo = [i for i in todo if i.get("identifier") == args.issue]
 
     plan = prioritise(todo)
     redrives = sum(1 for mode, _ in plan if mode in ("redraft", "terminal"))
@@ -1271,6 +1565,7 @@ def main() -> int:
     # drafted by this run nor still queued, and counting them as remaining
     # reported work that no longer exists (codex round 3).
     drafted, failed, done_redrives = 0, [], 0
+    stopped = ""
     elsewhere, elsewhere_redrives = 0, 0
     for mode, issue in batch:
         desc = issue.get("description") or ""
@@ -1300,10 +1595,19 @@ def main() -> int:
         # TWO-argument lambda; passing a third positional on the first-draft path
         # breaks that suite with a TypeError. The first-draft call stays exactly
         # the arity it has always been.
+        # ASK-6861: the plan verdict reads the title only, so it is judged BEFORE
+        # the model call. PR #1093 round 1: judged after, every plan ticket cost a
+        # discarded run and landed in `failed`, a failure report nothing clears.
+        shape = exec_shape_reason(issue.get("title") or "", "")
+        if shape:
+            print(f"  not drafted {issue['identifier']}: {shape}; "
+                  f"exec-ticket-sweep.py lists it for rewrite")
+            continue
+
         if mode == "redraft":
             attempt = redraft_state(desc)[0] + 1
             body, reason = draft_one(issue, args.timeout, REDRAFT_PROMPT.format(
-                attempt=attempt, cap=REDRAFT_CAP,
+                attempt=attempt, cap=REDRAFT_CAP, files_rule=FILES_RULE,
                 project=(issue.get("project") or {}).get("name") or "unassigned",
                 title=issue.get("title") or "",
                 old_dor=existing_dor(desc),
@@ -1313,6 +1617,11 @@ def main() -> int:
             body, reason = draft_one(issue, args.timeout)
         if not body:
             failed.append(f"{issue['identifier']}: {reason}")
+            if reason.startswith(RUNNER_REFUSED):
+                # The machine refused, and it refuses every issue behind this one the
+                # same way: stop, and leave the rest queued for the next night.
+                stopped = reason
+                break
             continue
 
         try:
@@ -1362,9 +1671,15 @@ def main() -> int:
     held_note = f", {len(unfiled)} STILL UNFILED" if unfiled else ""
     elsewhere_note = (f", {elsewhere} completed by another writer"
                       if elsewhere else "")
+    if stopped:
+        elsewhere_note += f"; STOPPED, {stopped}"
     print(f"dor-drafter: drafted {drafted}, {len(failed)} failed ({reported})"
           f"{carried_note}{held_note}{elsewhere_note}, {remaining} still queued: "
           f"{queue_breakdown(remaining, remaining_redrives)}")
+    if args.heartbeat:
+        # in = the runs that reached a verdict. A skip (another writer finished it)
+        # is neither work done nor work refused, so it is in neither count.
+        heartbeat(drafted + len(failed), drafted, queue=remaining)
     return 0
 
 

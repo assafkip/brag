@@ -47,6 +47,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 
@@ -144,6 +145,105 @@ def sustained_defers(fp: str, observations: int) -> bool:
     return fp == SUSTAINED_FINGERPRINT and observations < SUSTAINED_MIN_OBSERVATIONS
 
 
+# THE INTAKE BUDGET (ASK-3948): a flood breaker on NEW tickets, nothing more.
+#
+# Why these numbers and not the plan's "10 a day plus a second-firing rule"
+# (NEW-4 of stuck-work-synthesis-2026-11-07.md): both were measured against the
+# work Sana actually did, and both lose it.
+#   * Second firing first: `replay_alert_sustained_rule.py --rule global` loses
+#     8 of 11 worked tickets (ASK-2013, D9). Not built.
+#   * The cap, scored by `replay_alert_sustained_rule.py --rule flood --cap N`
+#     on the 30-day window captured 2026-11-28 (1,342 tickets, LOCAL days, the
+#     production predicate), with 2 per detector: cap 10 digests 7 worked
+#     tickets, 15 digests 5, 20 digests 1, 25 digests 0. So 25. A first cut at
+#     15 came from a sketch on UTC days; the late-evening follow-main tickets
+#     of 10-31 are what moved it.
+#   * Spillover rides this path but is NOT alert intake: 975 of 1,341 tickets
+#     in that 30-day window, 165 of them worked. Capping it loses about 150
+#     worked tickets. Its own limit is NEW-5 (ASK-3949), so it is outside the
+#     budget entirely and does not use it up.
+# The exempt classes still use a slot, and are never refused by it.
+BUDGET_GLOBAL_PER_DAY = 25
+BUDGET_PER_DETECTOR_PER_DAY = 2
+
+# Security, data loss, a red main, the disk floor. Code, not config: a class
+# that pages through any budget is a decision, and a decision is reviewed. The
+# security branch is the same words is_noise's override trusts.
+_BUDGET_EXEMPT = re.compile(
+    r"unsanctioned|reverted|SECURITY"
+    # The drain's own escalation names an alert about to be lost.
+    r"|data loss|lost data|a queued alert failed \d+ retries"
+    r"|red on (?:origin/)?main|main is red"
+    # [^\n], not [^.]: "9.0 GB free ... (floor 20 GB)" has a dot in between.
+    r"|disk full|disk[^\n]{0,80}\bfloor\b|\bfloor\b[^\n]{0,80}disk"
+    # RULE-2026-12-16-LOUDCAP: a model-gate cap that refuses calls stops a job's work for the
+    # day. 2026-12-17 its one alert was digested and an agent found the cap hours later.
+    # model_gate.check sends it once per job per day, so this cannot flood.
+    r"|model gate \(enforce\):[^\n]*calls refused"
+    # The unusable-ledger line refuses every job's calls (PR #1266 review, minor 1).
+    r"|model gate:[^\n]*mode enforce, refusing calls",
+    re.IGNORECASE)
+# spillover-linear-check.py's shape: "spillover <id> (<severity>) from <src>:".
+# The id is `sp-...` OR `defer-...`; matching only `sp-` budgeted 5 worked
+# tickets in the 30-day replay (ASK-4207..4210, 4504).
+_SPILLOVER = re.compile(r"^\s*spillover\s+\S+\s+\([a-z]+\)\s+from\s", re.IGNORECASE)
+_INSTANCE_PREFIX = re.compile(r"^\s*(?:\[[^\]]*\]\s*)+")
+
+
+def alert_detector(message: str) -> str:
+    """Which job raised this alert, for the per-detector cap.
+
+    The text before the first colon, with the `[instance]` prefix dropped: the
+    prefix names a checkout, and one detector firing from five worktrees
+    (`[kipi-system-ask-4948] disk-janitor: ...`) is one detector, not five.
+    Digits go, so "PR #90" and "PR #91" are the same job.
+    """
+    body = _INSTANCE_PREFIX.sub("", message or "").strip().lower()
+    head = body.split(":", 1)[0] if ":" in body[:60] else " ".join(body.split()[:3])
+    # Stop at the first path: "follow-main conflict in /Users/...: x" would
+    # otherwise key the detector on a machine path.
+    head = re.split(r"\s\S*/", " " + head, maxsplit=1)[0]
+    head = re.sub(r"[^a-z -]+", " ", head)
+    return " ".join(head.split())[:40] or "unknown"
+
+
+def budget_class(message: str) -> str:
+    """'spillover' (outside the budget), 'exempt' (counted, never refused) or
+    'budgeted'. One function so the replay scores what production decides."""
+    if _SPILLOVER.search(message or ""):
+        return "spillover"
+    if _BUDGET_EXEMPT.search(message or ""):
+        return "exempt"
+    return "budgeted"
+
+
+def budget_admits(tally: dict, detector: str, klass: str) -> tuple[bool, str]:
+    """(admit, reason). `tally` is today's {"global": n, "detectors": {d: n}}
+    BEFORE this alert. Pure, so the replay and the tests call this exact rule."""
+    if klass in ("spillover", "exempt"):
+        return True, klass
+    used = int(tally.get("global", 0))
+    if used >= BUDGET_GLOBAL_PER_DAY:
+        return False, f"global budget {BUDGET_GLOBAL_PER_DAY} a day used"
+    mine = int((tally.get("detectors") or {}).get(detector, 0))
+    if mine >= BUDGET_PER_DETECTOR_PER_DAY:
+        return False, (f"detector '{detector}' used its "
+                       f"{BUDGET_PER_DETECTOR_PER_DAY} a day")
+    return True, "within budget"
+
+
+def budget_charge(tally: dict, detector: str, klass: str, sign: int = 1) -> dict:
+    """The tally after charging (sign=1) or refunding (sign=-1) one ticket."""
+    if klass == "spillover":
+        return tally
+    out = {"global": max(0, int(tally.get("global", 0)) + sign),
+           "detectors": dict(tally.get("detectors") or {})}
+    if klass == "budgeted":
+        out["detectors"][detector] = max(
+            0, int(out["detectors"].get(detector, 0)) + sign)
+    return out
+
+
 def _default_state_dir() -> str:
     """The production state dir. Kept apart from _state_dir so the retry-queue
     guard can tell a redirected (test) state dir from the real one."""
@@ -173,6 +273,9 @@ def _state_dir() -> str:
 # message. Four identical alerts produced four fingerprints -- the exact flood
 # this file exists to stop, reproduced inside the fix.
 _VOLATILE = [
+    # ASK-5453: disk-janitor's exhausted alert ends with a census of the biggest dirs
+    # under ~, whose names and sizes move daily; one condition, one ticket.
+    (re.compile(r"; largest under ~:.*$"), " "),
     (re.compile(r"\[\d{4}-\d{2}-\d{2}[^\]]*\]"), " "),      # trailing timestamps
     (re.compile(r"\d{4}-\d{2}-\d{2}T[\d:.+Z-]+"), " "),     # iso stamps
     (re.compile(r"\d{4}-\d{2}-\d{2}"), " "),                # bare dates
@@ -194,6 +297,27 @@ _VOLATILE = [
 ]
 
 
+# ROLLUP ALERTS WHOSE TAIL IS A LIST OF JOB NAMES (ASK-6972). Job names are
+# words, so _VOLATILE keeps them, and a rollup whose job set changed between runs
+# hashed new every run: 50 launchd-watchdog and 15 launchd-fleet tickets in 30
+# days, one per firing, each closed as Duplicate by hand. The list is cut here,
+# per KNOWN shape, rather than by a generic "drop words after a colon" rule,
+# because that rule would also merge two genuinely different alerts from one
+# detector. A new rollup emitter gets its own line here and a test with its real
+# text. Group 1 is kept; the list between group 1 and group 2 is dropped; group 2
+# keeps a suffix that is its own condition ("[NOT filed to Linear: N]" means the
+# watchdog's per-job filing failed, which must not count on the plain ticket).
+_ROLLUP_LISTS = [
+    # launchd-health-check.py: "launchd watchdog: N job issue(s) -- a (x), b (y)"
+    re.compile(r"(launchd watchdog: \d+ job issue\(s\)) -- .*?((?: \[not filed to linear: \d+\])?)$",
+               re.DOTALL),
+    # consulting pipeline/launchd_watch.py:
+    # "launchd fleet: N job(s) reporting a nonzero last exit: a (exit 1) ...; b ..."
+    re.compile(r"(launchd fleet: \d+ job\(s\) reporting a nonzero last exit): .*()$",
+               re.DOTALL),
+]
+
+
 def fingerprint(message: str) -> str:
     """Stable id for 'the same alert, said again'.
 
@@ -203,6 +327,8 @@ def fingerprint(message: str) -> str:
     real 2026-08-10 #general strings as same-fingerprint pairs.
     """
     norm = message.strip().lower()
+    for pattern in _ROLLUP_LISTS:
+        norm = pattern.sub(r"\1\2", norm)
     for pattern, repl in _VOLATILE:
         norm = pattern.sub(repl, norm)
     return hashlib.sha256(norm.strip().encode("utf-8")).hexdigest()[:16]
@@ -610,6 +736,22 @@ def _registry_rows() -> list:
     return rows
 
 
+# ASK-458: a registry row's board name has ONE derivation,
+# linear_registry.linear_project; a retyped copy agrees the day it is written
+# and then drifts (ASK-729, ASK-840). Loaded by explicit path beside this file,
+# at import, so a missing module fails loudly here and never inside a guarded
+# call (PR #1040 r1), and no sys.path entry can pick up another copy.
+def _load_linear_registry():
+    import importlib.util as _ilu
+    _spec = _ilu.spec_from_file_location("linear_registry", os.path.join(os.path.dirname(os.path.abspath(__file__)), "linear_registry.py"))
+    _mod = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
+    return _mod
+
+
+linear_registry = _load_linear_registry()
+
+
 def _linear_project_of(entry: dict) -> str:
     """The name this row carries ON THE BOARD.
 
@@ -620,7 +762,7 @@ def _linear_project_of(entry: dict) -> str:
     live board 2026-08-15: of the 81 unset alert tickets, only 33 carried a
     `[label]` prefix that is an exact project name.
     """
-    return (entry.get("linear_project") or entry.get("name") or "").strip()
+    return linear_registry.linear_project(entry)  # ASK-458: delegate, never retype
 
 
 def project_candidates(message: str) -> list[str]:
@@ -958,6 +1100,24 @@ RETRY_CAP = 5
 # discarded the alert (PR #546 review, finding 3). The identifier in the line is
 # the ticket this replay actually landed on.
 _FILED_LINE = re.compile(r"^(?:filed|repeat #\d+ on) ([A-Z][A-Z0-9]*-\d+)\b")
+# A queued alert that lands on the budget digest was HANDLED: it is on the
+# digest ticket. Scoring it as a failed retry burned RETRY_CAP on a flood day
+# and retired the entry for good (PR #934 review round 1, finding 2).
+_DIGESTED_LINE = re.compile(r"^digested\b")
+# THE TICKET A CALLER MAY RECORD for its alert: its own, a counted repeat, or
+# the digest it was put on. pr-owner records this to send one alert per failed
+# write; reading only _FILED_LINE, a digested alert named nothing and pr-owner
+# re-asked every hour (PR #934 CI, test-pr-owner-contract P52). _FILED_LINE
+# stays narrower on purpose: it is what proves Linear answered (file_and_drain)
+# and what a drain adopts as a shape's own ticket, and neither may be the digest.
+_TICKET_LINE = re.compile(
+    r"^(?:filed|repeat #\d+ on|digested into) ([A-Z][A-Z0-9]*-\d+)\b")
+
+
+def ticket_named(line: str) -> str:
+    """The ticket this sink line names for its alert, or ""."""
+    m = _TICKET_LINE.match(line or "")
+    return m.group(1) if m else ""
 
 # A Linear identifier, as /linear-drain's mark-drained records it.
 _IDENTIFIER = re.compile(r"^[A-Z][A-Z0-9]*-\d+$")
@@ -1054,6 +1214,58 @@ def _queue_for_retry(message: str, fp: str, reason: str) -> tuple[str | None, st
     return (key, "queued") if ok else (None, "queue write failed")
 
 
+def _alert_description(message: str, fp: str) -> str:
+    """The ticket body. One builder, so the consumer pre-check in file_alert
+    judges the same bytes the create sends."""
+    return (
+        f"Filed automatically by the fleet alert path. The founder is not "
+        f"paged for these.\n\n```\n{message}\n```\n\n"
+        f"Repeats of this same alert will be counted on THIS ticket rather "
+        f"than opening new ones. If it recurs after you close it, that is a "
+        f"fresh ticket and a real recurrence.\n\n"
+        f"<!-- kipi-alert-fingerprint: {fp} -->"
+    )
+
+
+def _gate():
+    spec = importlib.util.spec_from_file_location(
+        "exec_ticket_gate", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         "exec_ticket_gate.py"))
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    return gate
+
+
+def no_consumer(message: str, fp: str = "") -> str:
+    """'' when this alert has a consumer and an action, else the refusal.
+
+    RULE-2026-12-13-CONSUMER (ASK-7043). Asked BEFORE the fingerprint lock, the
+    key lookup and the repeat path: a disk-low alert has nobody to work it, so
+    it opens no ticket and comments on none. The same consumer_verdict() runs
+    again inside ensure() at the create, so the two cannot disagree.
+    """
+    v = _gate().consumer_verdict(title_for(message), _alert_description(message, fp),
+                                 os.path.abspath(__file__))
+    return "" if v["ok"] else "; ".join(v["reasons"])
+
+
+def _exec_shape(title: str, description: str, check_hint: str) -> str:
+    """The execution-ticket check every filer runs before a create (ASK-6861).
+
+    One rule, owned by exec_ticket_gate.py and loaded by path, so this filer and
+    the PreToolUse hook on mcp__linear__save_issue cannot drift. An alert is a
+    defect report, so it is filed even when it names no code path (marked for
+    triage instead); a plan-shaped title raises PlanTicketRefused and the
+    caller records the create as failed, never silently dropped.
+    """
+    return _gate().ensure(title, description, check_hint=check_hint, defect=True,
+                          caller=os.path.abspath(__file__))
+
+
+ALERT_CHECK_HINT = ("after the fix merges, this alert's fingerprint does not fire again; "
+                    "alert-to-linear.py counts every repeat as a comment on this ticket.")
+
+
 def _create_failed(message: str, fp: str, reason: str) -> tuple[int, str]:
     """EXIT_FAILED with the message intact, and the alert queued for retry.
 
@@ -1148,6 +1360,13 @@ def drain_queued_alerts(limit: int = DRAIN_PER_RUN,
                                "identifier": filed.group(1)})
             out.append((True, f"retried {key}: {line}"))
             continue
+        if code == EXIT_OK and _DIGESTED_LINE.match(line):
+            # "digested" is not an identifier, so _drained_identifier never
+            # adopts the digest ticket as this shape's own ticket.
+            _append_op(queue, {"op": "drain", "key": key,
+                               "identifier": "digested"})
+            out.append((True, f"retried {key}: {line}"))
+            continue
         tries = failed.get(key, 0) + 1
         _append_op(queue, {"op": "retry_failed", "key": key,
                            "reason": line[:300]})
@@ -1180,6 +1399,169 @@ def file_and_drain(message: str) -> tuple[int, list[tuple[bool, str]]]:
     return code, lines
 
 
+DIGEST_KEY = "alert-budget-digest"
+DIGEST_TITLE = "Alert intake digest: alerts over the daily budget (ASK-3948)"
+
+
+def _budget_day(now: float) -> str:
+    return time.strftime("%Y-%m-%d", time.localtime(now))
+
+
+@contextlib.contextmanager
+def _budget_lock():
+    """ONE lock for the day's tally, held only for a read-modify-write.
+
+    The fingerprint lock does not cover this: two DIFFERENT shapes each hold
+    their own lock and would both read "1 used" and both create. So the slot is
+    reserved here BEFORE the create and refunded if the create fails, which is
+    how "counted only after a successful create" holds without holding a lock
+    across a 30s Linear call. Never raises; a lock that cannot be taken still
+    yields, because a stuck tally must not stop an alert.
+    """
+    fh = None
+    try:
+        os.makedirs(_state_dir(), exist_ok=True)
+        fh = open(os.path.join(_state_dir(), "budget.lock"), "a+")
+        fcntl.flock(fh, fcntl.LOCK_EX)
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh, fcntl.LOCK_UN)
+            fh.close()
+
+
+def _budget_key(now: float) -> str:
+    return f"budget-{_budget_day(now)}"
+
+
+def _budget_reserve(message: str, now: float) -> tuple[bool, str, tuple]:
+    """(admit, reason, refund-token). Charges the slot when admitted."""
+    detector, klass = alert_detector(message), budget_class(message)
+    with _budget_lock():
+        key = _budget_key(now)
+        tally = _read_state(key)
+        admit, reason = budget_admits(tally, detector, klass)
+        if admit:
+            _write_state(key, budget_charge(tally, detector, klass))
+    return admit, reason, (key, detector, klass)
+
+
+def _budget_refund(token: tuple) -> None:
+    key, detector, klass = token
+    with _budget_lock():
+        _write_state(key, budget_charge(_read_state(key), detector, klass, -1))
+
+
+def _digest(message: str, fp: str, ln, now: float, reason: str) -> tuple[int, str]:
+    """Put an over-budget alert on the ONE open digest ticket instead of its own.
+
+    One digest for the fleet, not one per detector: a flood across 40 detectors
+    would otherwise open 40 digests, which is the flood again. A shape already
+    put on the digest today is counted, not commented, so one alert repeating
+    all day is one line. Its own fingerprint state gets no ticket, so tomorrow
+    it files normally if it is still firing.
+
+    Called under the alert's fingerprint lock; takes the digest's lock inside
+    it. The digest path never takes another alert's lock, so the order cannot
+    invert.
+    """
+    day = _budget_day(now)
+    own = _read_state(fp)
+    if own.get("digested_day") == day:
+        _write_state(fp, {**own, "digested_count": int(own.get("digested_count", 1)) + 1,
+                          "last_at": now})
+        return EXIT_OK, (f"digested into {own.get('digest_identifier') or '?'} "
+                         f"(again today, counted): {title_for(message)}")
+    line = f"- {reason}: `{title_for(message)}`"
+    unresolved_labels: list = []
+    with _fingerprint_lock(DIGEST_KEY) as held:
+        if not held:
+            return _create_failed(message, fp, "digest lock not taken")
+        dstate = _read_state(DIGEST_KEY)
+        open_id = None
+        if dstate.get("issue_id"):
+            try:
+                issue = (ln.graphql(ISSUE_STATE_QUERY, {"id": dstate["issue_id"]})
+                         or {}).get("issue") or {}
+            except Exception:
+                issue = {}
+            st = ((issue.get("state") or {}).get("type") or "").lower()
+            if issue.get("id") and st not in ("completed", "canceled"):
+                open_id = issue["id"]
+        try:
+            if open_id:
+                ln.graphql(COMMENT_CREATE, {"input": {
+                    "issueId": open_id,
+                    "body": f"Over budget {day}:\n{line}\n\n```\n{message}\n```"}})
+                ident = dstate.get("identifier", "?")
+            else:
+                teams = (ln.graphql(TEAM_QUERY, {"key": TEAM_KEY}) or {}).get("teams") or {}
+                nodes = teams.get("nodes") or []
+                if not nodes:
+                    return _create_failed(message, fp, f"no Linear team {TEAM_KEY!r}")
+                payload = {
+                    "title": DIGEST_TITLE, "teamId": nodes[0]["id"],
+                    "description": (
+                        "Alerts that arrived after the day's intake budget was "
+                        f"used ({BUDGET_GLOBAL_PER_DAY} a day fleet-wide, "
+                        f"{BUDGET_PER_DETECTOR_PER_DAY} a day per detector). Each "
+                        "one is a comment here instead of a ticket. Security, "
+                        # No "disk floor" here (ASK-7043): disk-low alerts are
+                        # never filed, and the words matched the disk-low route.
+                        "data loss and red main alerts always file "
+                        "and use a slot, so a day's count can pass the cap. "
+                        "A detector "
+                        "that keeps landing here is the thing to fix.\n\n"
+                        f"First, {day}:\n{line}\n\n```\n{message}\n```\n\n"
+                        f"<!-- kipi-alert-fingerprint: {DIGEST_KEY} -->"),
+                }
+                payload["description"] = _exec_shape(payload["title"], payload["description"],
+                                                     ALERT_CHECK_HINT)
+                label_ids = _label_ids(ln, nodes[0]["id"], [OWNER_LABEL, TRIAGE_LABEL],
+                                       unresolved_labels)
+                if label_ids:
+                    payload["labelIds"] = label_ids
+                # ASK-839: a ticket with no project is unreachable by every
+                # checkout. The digest is fleet-wide, so it goes to the project
+                # of the checkout running this script, not the alerting repo.
+                project_id = _project_id_for(ln, nodes[0]["id"],
+                                             _digest_project_candidates())
+                if project_id:
+                    payload["projectId"] = project_id
+                data = ln.graphql(ISSUE_CREATE, {"input": payload})
+                issue = ((data or {}).get("issueCreate") or {}).get("issue") or {}
+                if not issue.get("id"):
+                    return _create_failed(message, fp, "digest issueCreate returned no issue")
+                ident = issue.get("identifier")
+                _write_state(DIGEST_KEY, {"issue_id": issue["id"], "identifier": ident,
+                                          "first_at": now})
+        except Exception as exc:
+            return _create_failed(message, fp, f"digest write failed ({exc})")
+    _write_state(fp, {**own, "digested_day": day, "digested_count": 1, "last_at": now,
+                      "digest_identifier": ident})
+    out = f"digested into {ident} ({reason}): {title_for(message)}"
+    if unresolved_labels:
+        out += f" [DEGRADED: no {', '.join(unresolved_labels)} label]"
+    return EXIT_OK, out
+
+
+def _digest_project_candidates() -> list:
+    """project_candidates' caller-stated and own-checkout rungs only: the
+    digest is not about the repo of whichever alert happened to open it."""
+    names = [n for n in (os.environ.get("KIPI_ALERT_PROJECT", "").strip(),
+                         os.environ.get("KIPI_ALERT_FALLBACK_PROJECT", "").strip())
+             if n]
+    with contextlib.suppress(Exception):
+        own = _own_checkout_project(_registry_rows())
+        if own and own not in names:
+            names.append(own)
+    return names
+
+
 def file_alert(message: str, now: float | None = None) -> tuple[int, str]:
     """(exit_code, human line). The whole job, in one place.
 
@@ -1195,6 +1577,21 @@ def file_alert(message: str, now: float | None = None) -> tuple[int, str]:
         _log_noise(message, now)
         return EXIT_OK, f"suppressed (noise, logged not filed): {title_for(message)}"
     fp = fingerprint(message)
+    why = no_consumer(message, fp)
+    if why:
+        # Logged, never dropped: noise.log is this path's own local record of
+        # every alert it chose not to file. EXIT_OK like noise, so a caller's
+        # halt branch does not turn a ruled-out ticket into a failure page.
+        # Two refusals share this exit: the row has no consumer (disk-low), or
+        # the message is a report with nothing to fix (ASK-2551: "Everything on
+        # track", "ok (was warn)"). The tag keeps them countable apart.
+        tag = "not-a-failure" if why.startswith("not a failure") else "no-consumer"
+        _log_noise(f"[{tag}] {message} :: {why}", now)
+        # spillover-linear-check.py reads "refused (no consumer" / "refused (not
+        # a failure" as terminal, so the words stay fixed.
+        said = "not a failure" if tag == "not-a-failure" else "no consumer"
+        return EXIT_OK, (f"refused ({said}, RULE-2026-12-13-CONSUMER), logged to "
+                         f"{_noise_log_path()}: {title_for(message)}")
     ln = _load_linear()
 
     try:
@@ -1312,6 +1709,27 @@ def _file_alert_serialized(message: str, fp: str, ln, now: float,
             f"{SUSTAINED_MIN_OBSERVATIONS} for this shape); NOT filed: "
             f"{title_for(message)}")
 
+    # THE INTAKE BUDGET (ASK-3948). Here, after the may_create guard and the
+    # sustained gate, so only a lock holder that would really create spends a
+    # slot, and a repeat on an open ticket (handled above) never touches it.
+    admit, reason, token = _budget_reserve(message, now)
+    if not admit:
+        return _digest(message, fp, ln, now, reason)
+    created = False
+    try:
+        code, line = _create_own_ticket(message, fp, ln, now)
+        created = line.startswith("filed ")
+        return code, line
+    finally:
+        # A slot is spent only by a ticket that exists. A failed or raising
+        # create gives it back, so a Linear outage cannot use up the day.
+        if not created:
+            _budget_refund(token)
+
+
+def _create_own_ticket(message: str, fp: str, ln, now: float) -> tuple[int, str]:
+    """The create half of _file_alert_serialized, split out so the budget's
+    refund wraps every exit of it. Same lock; called only from there."""
     # Bound BEFORE the try, never inside it. A name first assigned inside a
     # try/except is only bound on the paths that got that far, and the read of
     # it below sits outside the block -- the shape that turns one failure into a
@@ -1328,15 +1746,10 @@ def _file_alert_serialized(message: str, fp: str, ln, now: float,
         payload = {
             "title": title_for(message),
             "teamId": team_id,
-            "description": (
-                f"Filed automatically by the fleet alert path. The founder is not "
-                f"paged for these.\n\n```\n{message}\n```\n\n"
-                f"Repeats of this same alert will be counted on THIS ticket rather "
-                f"than opening new ones. If it recurs after you close it, that is a "
-                f"fresh ticket and a real recurrence.\n\n"
-                f"<!-- kipi-alert-fingerprint: {fp} -->"
-            ),
+            "description": _alert_description(message, fp),
         }
+        payload["description"] = _exec_shape(payload["title"], payload["description"],
+                                             ALERT_CHECK_HINT)
         # BOTH labels, and `needs-triage` only on a ticket being CREATED. A
         # repeat lands in the branch above and never reaches here, so re-marking
         # an issue a human already routed is structurally impossible rather than
@@ -1381,8 +1794,185 @@ def _file_alert_serialized(message: str, fp: str, ln, now: float,
     return EXIT_OK, line
 
 
+def _is_test_file(word: str) -> bool:
+    base = word.rsplit("/", 1)[-1]
+    return (base in ("pytest", "py.test")
+            or any(base.startswith(p) and base.endswith(x)
+                   for p in ("test-", "test_") for x in (".sh", ".py", ".bash")))
+
+
+def _is_test_cmd(cmd: str) -> bool:
+    """slack-notify.sh `_kipi_test_cmd`, ported: the program, or the first
+    non-option word after an interpreter, is a test file; `-m pytest|unittest`
+    counts; a `-c` payload is free text and never does."""
+    w = cmd.split()
+    if not w:
+        return False
+    prog = w[0].rsplit("/", 1)[-1]
+    interp = (prog in ("bash", "sh", "zsh", "dash", "-bash", "-zsh", "-sh")
+              or prog.startswith(("python", "Python")))
+    if not interp:
+        return _is_test_file(w[0])
+    i = 1
+    while i < len(w):
+        tok = w[i]
+        if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+            return False
+        if tok == "-m":
+            return i + 1 < len(w) and w[i + 1] in ("pytest", "unittest")
+        if tok.startswith("-"):
+            i += 1
+            continue
+        return _is_test_file(tok)
+    return False
+
+
+def _ancestor_runs_a_test():
+    """(pid, command) of the first ancestor running a test, else None.
+    Fails OPEN when ps is missing, as slack-notify does: a swallowed real alert
+    is worse than the leak this closes."""
+    pid, depth = os.getppid(), 0
+    while pid > 1 and depth < 40:
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=", "-o", "command=", "-p", str(pid)],
+                                 capture_output=True, text=True, timeout=5).stdout.strip()
+        except Exception:
+            return None
+        if not out:
+            return None
+        ppid, _, cmd = out.partition(" ")
+        if _is_test_cmd(cmd.strip()):
+            return pid, cmd.strip()
+        try:
+            pid = int(ppid)
+        except ValueError:
+            return None
+        depth += 1
+    return None
+
+
+# --- RECOVERY (ASK-2551) -------------------------------------------------------
+#
+# THE SCAR. alert-to-linear filed 2,130 tickets since October and closed none:
+# 646 were cancelled by hand on 2026-12-06, and ASK-7101 (a 06:10 podcast send
+# failure) stayed open after the 06:23 retry delivered. Inflow was automated and
+# outflow was a person, so the board only grew. PR #1204 closed the one shape the
+# launchd detector owns; every other emitter still had no way to say "that
+# condition is gone".
+#
+# THE EMITTER SAYS IT, NOT THIS FILE. Only the code that raised an alert knows it
+# recovered, so it re-sends the SAME message with --recovered. Same message means
+# same fingerprint (volatile spans are stripped), so no key registry exists to
+# drift: the failure and its recovery are tied by construction.
+#
+# NEVER CREATES. A recovery with no open ticket is a no-op, because a "recovered"
+# ticket would be the exact inflow this closes. It also does not take the
+# creation budget or the sustained-failure gate: neither can apply to a close.
+# "started" is closable on purpose (the condition is gone whatever the state);
+# the allowlist is of OPEN types, so Linear's `duplicate` type is never touched.
+RECOVER_OPEN_TYPES = ("triage", "backlog", "unstarted", "started")
+RECOVER_COMMENT = ("Recovered. The emitter reported this alert's condition has "
+                   "cleared.\n\nEvidence: {evidence}\n\nThe alert that opened this "
+                   "ticket:\n```\n{message}\n```\nClosed by alert-to-linear "
+                   "--recovered (ASK-2551). If it fires again, a new ticket opens.")
+
+
+def _done_state_id(ln, team_id: str) -> str:
+    """The team's first `completed` state (Done), or "" when it has none."""
+    nodes = (((ln.graphql(ln.TEAM_STATES_QUERY, {"teamId": team_id}).get("team")
+               or {}).get("states") or {}).get("nodes") or [])
+    done = sorted((n for n in nodes if n.get("type") == "completed"),
+                  key=lambda n: n.get("position") or 0)
+    return done[0]["id"] if done else ""
+
+
+def _drop_queued_failure(fp: str) -> int:
+    """Mark this shape's pending offline-queue entries drained, so a failure that
+    never reached Linear cannot file a ticket AFTER its recovery was reported.
+    The identifier is "recovered", which _IDENTIFIER does not match, so
+    _drained_identifier never adopts it as a ticket."""
+    queue = _load_queue()
+    if queue is None:
+        return 0
+    n = 0
+    try:
+        for item in queue.pending_items():
+            if (item.get("source") == ALERT_QUEUE_SOURCE
+                    and item.get("fingerprint") == fp):
+                _append_op(queue, {"op": "drain", "key": item["key"],
+                                   "identifier": "recovered"})
+                n += 1
+    except Exception:
+        return n
+    return n
+
+
+def recover_alert(message: str, evidence: str = "",
+                  now: float | None = None) -> tuple[int, str]:
+    """(exit_code, line). Close the open ticket for this alert's fingerprint.
+
+    Under the fingerprint lock, same as a filing, so a recovery cannot interleave
+    with the create it is closing. EXIT_OK for "nothing open" is deliberate: an
+    emitter reports recovery on every clean run, and most have no ticket.
+    """
+    now = time.time() if now is None else now
+    fp = fingerprint(message)
+    evidence = (evidence or "").strip() or "the emitter reported recovery, no detail given"
+    ln = _load_linear()
+    try:
+        ln.linear_api_key()
+    except Exception as exc:
+        return EXIT_NO_KEY, f"no Linear key configured ({exc}); recovery NOT applied: {message}"
+    with _fingerprint_lock(fp):
+        dropped = _drop_queued_failure(fp)
+        prior = _read_state(fp)
+        if not prior.get("issue_id"):
+            adopted = _drained_identifier(fp)
+            if adopted:
+                prior = {**prior, "issue_id": adopted, "identifier": adopted}
+        extra = f" (dropped {dropped} queued retry)" if dropped else ""
+        if not prior.get("issue_id"):
+            return EXIT_OK, f"recovered: no open ticket for this alert, nothing filed{extra}"
+        try:
+            issue = (ln.graphql(ISSUE_STATE_QUERY,
+                                {"id": prior["issue_id"]}) or {}).get("issue") or {}
+            state_type = ((issue.get("state") or {}).get("type") or "").lower()
+            if not issue.get("id") or state_type not in RECOVER_OPEN_TYPES:
+                return EXIT_OK, f"recovered: ticket already closed, nothing to do{extra}"
+            team_id = ((issue.get("team") or {}).get("id")) or ""
+            if not team_id:
+                nodes = ((ln.graphql(TEAM_QUERY, {"key": TEAM_KEY}) or {})
+                         .get("teams") or {}).get("nodes") or []
+                team_id = nodes[0]["id"] if nodes else ""
+            state_id = _done_state_id(ln, team_id) if team_id else ""
+            if not state_id:
+                return EXIT_FAILED, (f"recovery NOT applied: no completed state on team "
+                                     f"{TEAM_KEY}; ticket left open: {message}")
+            ln.graphql(COMMENT_CREATE, {"input": {
+                "issueId": prior["issue_id"],
+                "body": RECOVER_COMMENT.format(evidence=evidence, message=message)}})
+            data = ln.graphql(ln.ISSUE_UPDATE, {"id": prior["issue_id"],
+                                                "input": {"stateId": state_id}})
+            if not (data or {}).get("issueUpdate", {}).get("success"):
+                return EXIT_FAILED, (f"recovery NOT applied: issueUpdate refused for "
+                                     f"{prior.get('identifier', '?')}")
+        except Exception as exc:
+            return EXIT_FAILED, (f"recovery NOT applied ({exc}); ticket left open: "
+                                 f"{message}")
+        _write_state(fp, {**prior, "closed_at": now, "closed_by": "recovered"})
+        return EXIT_OK, f"closed {prior.get('identifier', '?')} on recovery{extra}"
+
+
 def main(argv: list[str]) -> int:
-    message = (argv[1] if len(argv) > 1 else "").strip()
+    args = list(argv[1:])
+    recovered = False
+    evidence = ""
+    if args and args[0] == "--recovered":
+        recovered = True
+        args = args[1:]
+        if len(args) >= 2 and args[0] == "--evidence":
+            evidence, args = args[1], args[2:]
+    message = (args[0] if args else "").strip()
     if not message:
         return EXIT_OK
 
@@ -1406,7 +1996,7 @@ def main(argv: list[str]) -> int:
     if capture:
         try:
             with open(capture, "a", encoding="utf-8") as fh:
-                fh.write(message + "\n")
+                fh.write(("RECOVERED: " if recovered else "") + message + "\n")
         except OSError as exc:
             print(f"alert-to-linear: capture to {capture} failed ({exc}); "
                   f"NOT filed: {message}", file=sys.stderr)
@@ -1425,6 +2015,30 @@ def main(argv: list[str]) -> int:
         print(f"alert-to-linear: REFUSED under pytest. NOT filed: {message}",
               file=sys.stderr)
         return EXIT_REFUSED_FIXTURE
+    # ASK-6957 (sp-fc4ab068): a BASH suite that calls this file directly has no
+    # PYTEST_CURRENT_TEST, and without KIPI_LINEAR_API_URL it filed for real.
+    # slack-notify.sh closed that for its callers with an ancestor walk (ASK-743);
+    # this is the same walk, so a direct call is held to the same bar. A suite
+    # isolated by its own means (a loopback API URL, KIPI_NOTIFY_TEST_ISOLATED=1)
+    # is let through, exactly as slack-notify lets it through.
+    if (not os.environ.get("KIPI_LINEAR_API_URL")
+            and os.environ.get("KIPI_NOTIFY_TEST_ISOLATED") != "1"):
+        hit = _ancestor_runs_a_test()
+        if hit:
+            print(f"alert-to-linear: REFUSED -- fixture run (ancestor pid {hit[0]} "
+                  f"runs a test: {hit[1][:160]}). NOT filed: {message}",
+                  file=sys.stderr)
+            return EXIT_REFUSED_FIXTURE
+
+    if recovered:
+        try:
+            code, line = recover_alert(message, evidence)
+        except Exception as exc:                   # never crash a Stop hook
+            print(f"alert-to-linear: unexpected {exc!r}; recovery NOT applied: "
+                  f"{message}", file=sys.stderr)
+            return EXIT_FAILED
+        print(f"alert-to-linear: {line}", file=sys.stdout if code == EXIT_OK else sys.stderr)
+        return code
 
     try:
         code, lines = file_and_drain(message)

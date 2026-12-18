@@ -154,6 +154,16 @@ printf '%s\n' "$*" >> "$FAKE_GHLOG"
 case "$*" in
   "pr list"*) cat "$FAKE_PR_FILE" 2>/dev/null ;;
   "pr view "*"--json autoMergeRequest"*) cat "$FAKE_ARMED_FILE" 2>/dev/null ;;
+  # spec-merge-gate.py's reads (ASK-4947): a head, no files, no specs at it.
+  "pr view "*"--json number,headRefOid,headRefName,title,body"*)
+    echo '{"number": 2, "headRefOid": "feedface", "headRefName": "sana/ask-143", "title": "t", "body": ""}' ;;
+  # FAKE_SPEC_HELD set: the PR edits held-spec.md and it reads in-progress (exit 2).
+  "api --paginate "*"/files"*)
+    [ -n "${FAKE_SPEC_HELD:-}" ] && printf 'modified\t.prd-os/issues/held-spec.md\n' ; : ;;
+  "api repos/"*"contents/.prd-os/issues?"*)
+    [ -n "${FAKE_SPEC_HELD:-}" ] && echo held-spec.md ; : ;;
+  "api -H "*"contents/.prd-os/issues/held-spec.md"*)
+    printf -- '---\nid: held-spec\nstatus: in-progress\n---\n' ;;
   "pr view"*) cat "$FAKE_SHA_FILE" 2>/dev/null ;;
   "pr merge"*)
     RC="$(cat "$FAKE_MERGE_RC_FILE" 2>/dev/null || echo 0)"
@@ -177,6 +187,8 @@ export FAKE_GHLOG="$WORK/gh.log" FAKE_ARMED_FILE="$WORK/armed" \
 AM_SLUG="$(bash -c '. "$1/q-system/.q-system/scripts/repo-slug-lib.sh"; slug_for_repo "$1" "$1/instance-registry.json"' _ "$ROOT" 2>/dev/null)"
 am_record() { bash -c '. "$1/q-system/.q-system/scripts/repo-slug-lib.sh"; printf "%s/pr-reviews/%s.automerge" "$2" "$(artifact_key "$3" "$4")"' _ "$ROOT" "$FAKE_STATE" "$AM_SLUG" "$1"; }
 
+# Holds memory note `arming-auto-merge-is-the-merge-on-this-repo` (ASK-7149): arming IS the
+# merge, so converge arms only after the reviewer's APPROVE verdict has returned.
 # arm_case <pr> <record: armed|unarmed|none> <merge-rc>
 arm_case() {
   : > "$FAKE_GHLOG"; : > "$FAKE_PAGES"; echo false > "$FAKE_ARMED_FILE"
@@ -229,6 +241,18 @@ grep -c 'autoMergeRequest' "$FAKE_GHLOG" >/dev/null 2>&1 \
   && fail "ASK-310: converge re-probed the arm state of a PR the record already calls armed -- a second reader of one input"
 ok "ASK-310: approved + recorded armed -> no gh arm call and no re-probe"
 
+# PR #816 review finding 5: a spec hold is not "refused by gh" (gh never ran).
+export FAKE_SPEC_HELD=1
+arm_case 6 unarmed 0
+unset FAKE_SPEC_HELD
+[ "$(arm_calls 6)" = "0" ] || fail "spec hold: converge sent $(arm_calls 6) arm(s) on a PR whose spec reads in-progress"
+grep -q 'refused by gh' "$FAKE_PAGES" \
+  && fail "PR #816 finding 5: a spec hold was paged as a gh refusal, but gh never ran: $(cat "$FAKE_PAGES")"
+grep -q 'held-spec.md reads status: in-progress' "$FAKE_PAGES" \
+  || fail "PR #816 finding 5: the spec hold page does not carry the gate's line: $(cat "$FAKE_PAGES")"
+grep -q 'gh pr merge' "$FAKE_PAGES" && fail "spec hold: the page names a merge command: $(cat "$FAKE_PAGES")"
+ok "PR #816: a spec hold pages as held by the spec gate, never as a gh refusal, and arms nothing"
+
 # --- PR #429 review nits: automerge_arm's own contract ------------------------
 # Driven directly against the lib, with the same logging fake gh.
 arm_unit() {  # arm_unit <dir> -> "STATE|ERR", gh calls appended to FAKE_GHLOG
@@ -275,7 +299,7 @@ ok "missing --issue -> usage error, never guesses an issue"
 # ahead of origin/main, because "remember to open it" is not enforcement.
 grep -q 'gh pr create' "$ROOT/q-system/.q-system/scripts/linear-worker.sh" \
   || fail "worker cannot open a PR itself; an agent that forgets strands its own work"
-grep -q 'rev-list --count origin/main..HEAD' "$ROOT/q-system/.q-system/scripts/linear-worker.sh" \
+grep -qF 'rev-list --count "origin/$DEFAULT_BRANCH..HEAD"' "$ROOT/q-system/.q-system/scripts/linear-worker.sh" \
   || fail "PR auto-open must be gated on commits existing, or an empty branch opens an empty PR"
 ok "worker opens the PR in code when commits are pushed but no PR exists"
 
@@ -489,6 +513,162 @@ set -e
   || fail "a REFUSAL was charged as a failed attempt; three would falsely mark the issue stuck (ASK-275): count=$(att_count ASK-T836)"
 ok "a refusal costs no attempt, so correct refusals never accumulate into stuck"
 unset REAL_LEDGER ISSUE_UNDER_TEST
+
+# --- ASK-2010: a BRAKED round is not a failed one ----------------------------
+# linear-worker.sh exits 3 when the usage breaker holds the bot: the round did NO
+# work and that is deliberate. converge read WRC and spent it on two message
+# strings (claude review of PR #472, major 1), so a braked round fell straight
+# through to the no-PR branch -- it charged the issue an attempt and paged "Sana
+# could not open a PR", blaming the agent for work the fleet's own budget
+# refused. Three ticks of that mark a healthy issue STUCK.
+#
+# Same shape as the env_halt branch already here: an unattempted issue is not a
+# failed one. Different cause, so a different code; the worker, control.py and
+# this driver all answer 3 for a budget pause.
+cat > "$WORK/bin/brakedworker" <<'EOF'
+#!/usr/bin/env bash
+# The brake's real shape, copied from linear-worker.sh: one line, then code 3.
+echo "PAUSED: usage breaker holds 'worker' (see /dev/null). No work this run." >&2
+exit 3
+EOF
+chmod +x "$WORK/bin/brakedworker"
+brake_att() { python3 "$ROOT/q-system/.q-system/scripts/attempts-ledger.py" \
+  "$FAKE_STATE/linear-worker-attempts.json" get ASK-T2010 count 0 2>/dev/null || echo 0; }
+: > "$FAKE_PAGES"
+echo "" > "$FAKE_PR_FILE"; echo "0" > "$FAKE_ROUND_FILE"
+set +e
+KIPI_CONVERGE_WORKER="$WORK/bin/brakedworker" KIPI_NOTIFY="$WORK/bin/pagesink" \
+  bash "$CONV" --issue ASK-T2010 --max-rounds 4 >"$WORK/out" 2>&1
+RC=$?
+set -e
+[ "$RC" = "3" ] \
+  || fail "THE DEFECT: a braked worker must end converge at exit 3 (budget cap), got rc=$RC
+      $(sed 's/^/        /' "$WORK/out")"
+[ "$(brake_att)" = "0" ] \
+  || fail "THE DEFECT: a braked round charged the issue an attempt (count=$(brake_att)); three of those mark a healthy issue stuck"
+[ -s "$FAKE_PAGES" ] \
+  && fail "THE DEFECT: a braked round paged -- the breaker files its own one ticket and this blames Sana on top.
+      Pages: $(cat "$FAKE_PAGES")"
+ok "ASK-2010: worker rc=3 -> converge exits 3, charges no attempt, pages nobody"
+
+# --- ASK-4112: a PR that already MERGED is the goal, not "no PR" --------------
+# THE MEASURED DEFECT. pr_for_branch lists OPEN PRs only (gh's default state).
+# From 2026-11-02 to 2026-11-09T01:30Z, 7 of the 29 exit-7 "no PR" stops had a PR
+# on that exact branch that had already merged. One of them: the ASK-796 PR
+# opened 15:29:40Z, merged 15:31:13Z, converge STOP exit-7 at 15:34:05Z. (The repo
+# is left unnamed: this file ships to every instance.)
+# Each one charged an attempt and paged "stopped, no PR" on a run whose work had
+# landed, and the fleet's yield read 3 merged PRs in 35 runs when it was 10.
+#
+# The fake gh answers the open list and the merged list separately, the way the
+# real one does, and returns gh's own JSON for the merged list so converge's
+# filter is what gets tested, not a pre-filtered answer.
+cp "$WORK/bin/gh" "$WORK/bin/gh.orig4112"
+cat > "$WORK/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_GHLOG"
+case "$*" in
+  "pr list"*"--state merged"*) cat "$FAKE_MERGED_FILE" 2>/dev/null ;;
+  "pr list"*) cat "$FAKE_PR_FILE" 2>/dev/null ;;
+  "pr view"*) cat "$FAKE_SHA_FILE" 2>/dev/null ;;
+esac
+exit 0
+EOF
+chmod +x "$WORK/bin/gh"
+# The worker opens PR 7 and it merges inside the round, which is the ASK-796
+# shape. createdAt is the worker's own clock unless the case pins it earlier.
+cat > "$WORK/bin/mergingworker" <<'EOF'
+#!/usr/bin/env bash
+NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+printf '[{"number":7,"createdAt":"%s","mergedAt":"%s"}]\n' "${FAKE_CREATED_AT:-$NOW}" "$NOW" > "$FAKE_MERGED_FILE"
+exit 0
+EOF
+chmod +x "$WORK/bin/mergingworker"
+export FAKE_MERGED_FILE="$WORK/merged.json"
+
+# merged_case <converge.sh> <issue> -> RC, pages in $FAKE_PAGES, gh calls in $FAKE_GHLOG
+merged_case() {
+  rm -f "$ATT"; : > "$FAKE_PAGES"; : > "$FAKE_GHLOG"; : > "$FAKE_MERGED_FILE"
+  echo "" > "$FAKE_PR_FILE"; echo "0" > "$FAKE_ROUND_FILE"
+  set +e
+  KIPI_CONVERGE_WORKER="$WORK/bin/mergingworker" KIPI_NOTIFY="$WORK/bin/pagesink" \
+    bash "$1" --issue "$2" --max-rounds 4 >"$WORK/out" 2>&1
+  RC=$?
+  set -e
+}
+
+# Case 1: no open PR, PR 7 created AND merged after this run started.
+unset FAKE_CREATED_AT
+merged_case "$CONV" ASK-T4112
+[ "$RC" = "0" ] && [ "$(att_count ASK-T4112)" = "0" ] && [ ! -s "$FAKE_PAGES" ] \
+  || fail "ASK-4112 THE DEFECT: PR #7 on sana/ask-t4112 merged inside this run and converge called it 'no PR'.
+      want rc=0, attempts=0, no page
+      got  rc=$RC, attempts=$(att_count ASK-T4112), pages: $(cat "$FAKE_PAGES" 2>/dev/null)
+$(sed 's/^/        /' "$WORK/out")"
+grep -q 'MERGED' "$WORK/out" \
+  || fail "ASK-4112: exit 0 with no line saying the PR merged, so the run log cannot tell it from a dry run: $(cat "$WORK/out")"
+grep -q -- '--head sana/ask-t4112 --state merged' "$FAKE_GHLOG" \
+  || fail "ASK-4112: the merged lookup did not ask about THIS branch, so any merged PR in the repo could pass for this run's work.
+      gh calls:
+$(sed 's/^/        /' "$FAKE_GHLOG")"
+ok "ASK-4112: a PR this run opened that already merged -> exit 0, no attempt charged, no page"
+
+# Case 2: same, but PR 7 was created BEFORE this run started (an older PR on a
+# reused branch). It is not this run's work, so the stop stays as it is today.
+export FAKE_CREATED_AT="2026-01-01T00:00:00Z"
+merged_case "$CONV" ASK-T4113
+[ "$RC" = "7" ] \
+  || fail "ASK-4112: a PR created before this run started was taken as this run's work: rc=$RC, want 7
+$(sed 's/^/        /' "$WORK/out")"
+[ "$(att_count ASK-T4113)" = "1" ] \
+  || fail "ASK-4112: an older merged PR must leave today's exit-7 charge in place: attempts=$(att_count ASK-T4113), want 1"
+ok "ASK-4112: a merged PR created before the run started is not this run's -> exit 7 as before"
+
+# Case 3, NEGATIVE SELF-TEST: case 2 has to be able to fail. A mutant converge
+# with the created-after-start filter removed must turn case 2 red. The mutant
+# runs from a temp dir of symlinks to the real scripts, so nothing is written
+# into this checkout. The anchor is asserted first: a mutation that matched
+# nothing would run the real code and pass vacuously.
+MUT="$WORK/mut"; mkdir -p "$MUT"
+for f in "$ROOT/q-system/.q-system/scripts/"*; do ln -s "$f" "$MUT/"; done
+rm -f "$MUT/converge.sh"
+python3 - "$CONV" "$MUT/converge.sh" <<'PY' || fail "ASK-4112 self-test: the created-after-start filter anchor is not in converge.sh"
+import sys
+src = open(sys.argv[1], encoding="utf-8").read()
+anchor = " or created < start"
+if src.count(anchor) != 1:
+    raise SystemExit(1)
+open(sys.argv[2], "w", encoding="utf-8").write(src.replace(anchor, ""))
+PY
+# rc 0 AND converge's own DONE exit-0 line. "rc is not 7" also passed a mutant
+# that crashed before any converge logic ran (PR #691 review round 1, minor).
+mutant_took_merged_path() { [ "$RC" = "0" ] && grep -q 'DONE exit-0: PR #7 on sana/ask-t411[45] already MERGED' "$WORK/out"; }
+KIPI_SKEL="$ROOT" merged_case "$MUT/converge.sh" ASK-T4114
+mutant_took_merged_path \
+  || fail "ASK-4112 self-test: converge with the created-after-start filter REMOVED did not take the merged branch on case 2 (rc=$RC), so case 2 cannot catch that filter going missing
+$(sed 's/^/        /' "$WORK/out")"
+ok "ASK-4112 self-test: dropping the created-after-start filter turns case 2 red (mutant rc=$RC)"
+
+# The self-test's own negative: a mutant that dies before any converge logic
+# runs must NOT read as "took the merged branch".
+# The link goes first: every name in $MUT is a symlink into the real scripts
+# dir, so a write to a linked name lands in the repo (PR #691 review round 2).
+rm -f "$MUT/converge-crash.sh"
+[ ! -e "$MUT/converge-crash.sh" ] || fail "ASK-4112 self-test: $MUT/converge-crash.sh still exists, and writing it could reach a repo file"
+python3 - "$MUT/converge.sh" "$MUT/converge-crash.sh" <<'PY' || fail "ASK-4112 self-test: the crash-mutant anchor is not in the mutant"
+import sys
+src = open(sys.argv[1], encoding="utf-8").read()
+anchor = "set -uo pipefail\n"
+if src.count(anchor) != 1:
+    raise SystemExit(1)
+open(sys.argv[2], "w", encoding="utf-8").write(src.replace(anchor, anchor + "exit 1\n"))
+PY
+KIPI_SKEL="$ROOT" merged_case "$MUT/converge-crash.sh" ASK-T4115
+mutant_took_merged_path \
+  && fail "ASK-4112 self-test: a mutant that crashed before any converge logic (rc=$RC) passed as having taken the merged branch, so the self-test above cannot tell a real catch from a crash"
+ok "ASK-4112 self-test: a mutant that crashes early does not pass the self-test (rc=$RC)"
+unset FAKE_CREATED_AT
+cp "$WORK/bin/gh.orig4112" "$WORK/bin/gh"
 
 # --- wiring ------------------------------------------------------------------
 grep -q 'pr-verdict-lib.sh' "$CONV" || fail "converge.sh must use the shared verdict lib"

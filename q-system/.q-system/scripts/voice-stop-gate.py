@@ -4,6 +4,11 @@ voice-stop-gate.py - Final voice check on assistant chat output.
 
 Stop hook for Claude Code.
 
+NAMING (ASK-5398): the word lists this gate runs (voice-lint, voice-substance-lint) are
+advisory linters. No exit counts them as the voice check. The voice loop is the full path,
+`plugins/kipi-core/scripts/voice_full_gate.py` (`gate_draft --full`); a send is verified
+there (voice-send-check.py), not by a chat-turn lint.
+
 The voice-lint PostToolUse hook only fires on file writes. Most voice
 failures happen in chat output — drafts I produce for the founder to
 copy-paste into X, LinkedIn, email, DMs. None of those reach a file.
@@ -360,6 +365,54 @@ def extract_publishable(text):
     return draft if draft else text
 
 
+# A "=== DRAFT ===" section, the way the reply lanes print a draft (RULE-2026-11-12-A): everything up
+# to the next "=== NAME ===" heading or the end of the message.
+_DRAFT_SECTION_RE = re.compile(r"(?ms)^=== DRAFT ===[ \t]*\n(.*?)(?=^=== [A-Z][A-Z ]+ ===|\Z)")
+
+
+VOICE_SCOPE_LINT_OPT_IN = ("q-system", ".q-system", "data", "voice-scope-lint.json")
+
+
+def voice_scope_active():
+    """True only where this instance carries q-system/.q-system/data/voice-scope-lint.json with
+    {"narrow": true}. Absent, unreadable, corrupt, non-UTF-8 or any other value: False, the old
+    whole-message lint (ASK-6173, RULE-2026-12-01-VSCOPE).
+    why: the narrowing is safe only where an exit gate stands behind this lint, so a SENT inline draft
+    still meets a voice check. Three probes tried to infer that from other components' config (the
+    registry path, a hardcoded checkout, settings.json text) and each misread a login or instance it
+    never saw: #976 round 3, the bot logins under CLAUDE_CONFIG_DIR. The instance now declares it.
+    The skeleton ships no such file. data/, not config/: the skeleton sync excludes data/ (an
+    instance-owned subtree), like authorship-reporter.path and voice-channels.json (PR #730 review). RCA: q-system/output/rca/rca-stop-gate-narrowing-predicate-2026-12-02.md
+    in consulting."""
+    try:
+        data = json.loads(INSTANCE_ROOT.joinpath(*VOICE_SCOPE_LINT_OPT_IN).read_bytes().decode("utf-8"))
+        return isinstance(data, dict) and data.get("narrow") is True
+    except Exception:  # noqa: BLE001 - any failure to read the declaration means not declared
+        return False
+
+
+def extract_lintable(text):
+    """The draft content the voice LINT reads, or '' when the message is a reply to the founder.
+
+    ASK-6173 step 4 (RULE-2026-12-01-VSCOPE): words need his voice when they leave this machine to
+    a person. A reply TO HIM is not that, so this has NO whole-message fallback. It lints only what is
+    set off as a draft: "=== DRAFT ===" sections (a section inside a fence is skipped: that is a reply
+    quoting lane output), and, when the message carries publish framing, prose fences and blockquotes.
+    A prose fence under publish framing IS linted, because a fenced draft is the standard shape; a fence
+    quoting lane output under publish framing is therefore linted too, and that is accepted.
+    Before, "email draft" or "for LinkedIn" in an analysis reply with no fence linted the whole message
+    (72 holds in 30 days; replay on ASK-6173).
+
+    `extract_publishable` above is NOT changed: the gtm chat gates (reddit, assaf) and the route path
+    import it, and the whole-message fallback is what lets their persona lint and semantic judge see an
+    inline draft (PR #724 review, majors 1 and 2). main() calls this one only where voice_scope_active() (an exit gate stands behind the lint)."""
+    unfenced = _FENCE_RE.sub("", text)
+    segments = [m.strip() for m in _DRAFT_SECTION_RE.findall(unfenced)]
+    if _PUBLISH_MARKER_RE.search(text):
+        segments.append(extract_setoff_draft(text))
+    return "\n\n".join(s.strip() for s in segments if s.strip())
+
+
 def extract_setoff_draft(text):
     """The set-off draft ONLY -- prose fences and blockquotes, never the
     whole-message fallback.
@@ -546,6 +599,13 @@ def authorship_page():
         # BEFORE the consuming read, not after: --drain-page deletes what it
         # returns, and an instance without the alert script was eating the
         # page permanently (fallback-review sub-finding, round 7).
+        return
+    # ASK-6957: the same reasoning one step on. Under pytest slack-notify.sh
+    # REFUSES to file, so draining the page there deleted a live alert and
+    # delivered nothing (PR #219 review minor: a capability-gate run of the drain
+    # test ate a pending page in any instance whose reporter resolves). The
+    # predicate is slack-notify's own first refusal, so the two cannot disagree.
+    if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("KIPI_ALERT_CAPTURE"):
         return
     argv = _reporter_argv("--drain-page")
     if argv is None:
@@ -1162,7 +1222,10 @@ def main():
     text = find_final_assistant_text(transcript_path)
     request = find_final_user_text(transcript_path)
     # Gate only real drafts; a conversational reply to the founder is not voice-checked.
-    draft = extract_publishable(text)
+    # ASK-6173 step 4: the LINT reads only set-off drafts. The route-receipt decision below keeps the
+    # loose reading, so a routed turn whose draft is inline is still held (PR #724 review, major 2).
+    loose = extract_publishable(text)
+    draft = extract_lintable(text) if voice_scope_active() else loose
     if len(draft.encode("utf-8")) < MIN_TEXT_BYTES:
         # NOT a bare `finish_ok()`, and the difference is the founder's actual
         # workflow. He types "write me a post"; the assistant answers with the
@@ -1179,7 +1242,8 @@ def main():
         # gate's own feedback would otherwise complete with no receipt). See
         # `request_is_current` and `reply_carries_a_draft`. The framed-draft
         # path below keeps its check whatever triggered it, for the same reason.
-        if request_is_current(transcript_path) or reply_carries_a_draft(text):
+        if (request_is_current(transcript_path) or reply_carries_a_draft(text)
+                or len(loose.encode("utf-8")) >= MIN_TEXT_BYTES):
             try:
                 enforce_route_receipt(request, text)
             except RouteBoundaryError as exc:
@@ -1204,8 +1268,17 @@ def main():
             f"{exc}\n")
         sys.exit(2)
 
+    # WHY UNDER THE INSTANCE ROOT (ASK-4277): voice_suppressions.check() leaves a draft
+    # OUTSIDE the root on the old marker behaviour. A system-temp draft is outside it,
+    # so a chat draft carrying the in-file skip marker cleared this gate, which the
+    # rule says honors no marker. Inside the root the K7 switch applies to it.
+    tmp_dir = INSTANCE_ROOT / ".voice-stop-gate-tmp"
+    try:
+        tmp_dir.mkdir(exist_ok=True)
+    except OSError:
+        tmp_dir = None  # read-only tree: fall back to system temp, as before
     with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".md", delete=False, encoding="utf-8"
+        mode="w", suffix=".md", delete=False, encoding="utf-8", dir=tmp_dir
     ) as tmp:
         tmp.write(draft)
         tmp_path = tmp.name

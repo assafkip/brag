@@ -3,8 +3,9 @@
 issue lr-drift-trigger-proof. A scheduled reporter says what a declared hub
 instance has that the skeleton lacks, resolves both paths from the registry
 (the skeleton entry must be the reporter's own root, so a worktree never
-reports as the skeleton), appends the propagation streak summary, and delivers
-via slack_founder.deliver only when launched by its plist.
+reports as the skeleton), appends the propagation streak summary, and files
+to Sana through engineering_route.to_sana only when launched by its plist and only
+in a week with drift or something unreadable (ASK-4479 S2).
 
 Every tree here is tmp; the registry and hubs file are fixtures.
 """
@@ -96,6 +97,42 @@ def test_a_hub_that_is_merely_behind_the_skeleton_is_not_reported_as_drift(tmp_p
     assert "differs  q-system/lessons/forked.md" in out and "changed.md" not in out and "1 more are just behind" in out, out
 
 
+def _mark_local(root, entries):
+    p = root / "q-system" / ".q-system" / "drift-hubs.json"
+    d = json.loads(p.read_text())
+    d["local"] = {"ASK_AI_consultant": entries}
+    p.write_text(json.dumps(d))
+
+
+def test_a_path_marked_local_with_a_reason_stops_counting_and_one_without_still_counts(tmp_path):
+    # ASK-7071: two hub-only scripts with no caller anywhere kept the weekly
+    # report owed forever, because the reporter had no way to say "this one
+    # belongs to the hub". The reason is the audit trail: an entry with an
+    # empty reason must NOT silence drift, or the map becomes a mute button.
+    root, hub = _fixture(tmp_path)
+    (hub / "q-system" / ".q-system" / "scripts" / "hub-tool.py").write_text("print('x')\n")
+    (hub / "q-system" / ".q-system" / "scripts" / "no-reason.py").write_text("print('y')\n")
+    _mark_local(root, {"q-system/.q-system/scripts/hub-tool.py": "no caller outside the hub",
+                       "q-system/.q-system/scripts/no-reason.py": "  "})
+    r = _run(root, "--dry-run")
+    assert r.returncode == 0, r.stderr
+    assert "hub-tool.py" not in r.stdout, r.stdout
+    assert "absent   q-system/.q-system/scripts/no-reason.py" in r.stdout, r.stdout
+    assert "ASK_AI_consultant has 1 the skeleton lacks" in r.stdout, r.stdout
+
+    _mark_local(root, {"q-system/.q-system/scripts/hub-tool.py": "no caller outside the hub",
+                       "q-system/.q-system/scripts/no-reason.py": "hand-run only"})
+    r = _run(root, "--dry-run")
+    assert "ASK_AI_consultant: no drift (2 marked instance-local)" in r.stdout, r.stdout
+
+
+def test_the_live_local_map_gives_every_entry_a_reason():
+    local = json.loads(HUBS.read_text()).get("local", {})
+    for hub, entries in local.items():
+        for path, why in entries.items():
+            assert isinstance(why, str) and why.strip(), (hub, path)
+
+
 def test_no_drift_when_equal(tmp_path):
     root, hub = _fixture(tmp_path)
     r = _run(root, "--dry-run")
@@ -145,7 +182,7 @@ def test_streak_summary_is_appended(tmp_path):
     assert "streak 4, 0 escalations in 30d" in r.stdout, r.stdout
 
 
-def test_delivery_goes_through_slack_founder_and_is_refused_under_pytest(tmp_path):
+def test_delivery_goes_to_sana_and_is_refused_under_pytest(tmp_path):
     root, hub = _fixture(tmp_path)
     (hub / "q-system" / "lessons" / "only-here.md").write_text("---\ntitle: only here\n---\nx\n")
     m = _mod()
@@ -185,8 +222,8 @@ def test_loading_helpers_leaves_the_bytecode_flag_as_it_found_it(tmp_path):
 
 def test_never_references_the_fleet_alert_path():
     src = REPORT.read_text()
-    assert "slack-notify" not in src, "founder-facing; never the Linear alert path"
-    assert "slack_founder" in src
+    assert "slack-notify" not in src, "files through the engineering_route sibling, never the script"
+    assert "engineering_route" in src
 
 
 def test_plist_template_runs_it_monday_0645_with_the_trigger_marker():
@@ -236,12 +273,13 @@ def test_cli_without_the_marker_prints_and_says_it_did_not_send(tmp_path):
 
 
 def test_a_launchd_run_whose_delivery_fails_exits_nonzero_and_a_delivered_one_exits_zero(tmp_path, monkeypatch, capsys):
-    """PR #294 review, major: main() returned 0 after Slack refused, so the
+    """PR #294 review, major: main() returned 0 after Telegram refused, so the
     scheduled reporter's only alert vanished with a success exit that launchd,
     the deadman and run-step-audit all read as fine. Three shapes, one rule:
     launched by the plist and not delivered is a failure; printed-not-sent
     (no plist marker) and dry-run stay 0 because nothing was owed."""
     root, hub = _fixture(tmp_path)
+    (hub / "q-system" / "lessons" / "only-here.md").write_text("---\ntitle: only here\n---\nx\n")
     m = _mod()
     monkeypatch.setenv("KIPI_TRIGGER", "launchd")
     assert m.main(["--root", str(root)], deliver=lambda msg: {"delivered": False, "refused": True}) == 2
@@ -264,7 +302,9 @@ def test_single_caller_the_plist_template_is_the_only_one_in_the_tree():
     root = HERE.parent.parent.parent
     out = subprocess.run(["git", "-C", str(root), "grep", "-l", "--", "lessons-drift-report.py"], capture_output=True, text=True).stdout
     rel = sorted(l for l in out.splitlines() if l and not l.startswith(".prd-os/"))
+    # The census lists it in ROUTED_TO_SANA: a check on its route, not a caller (ASK-4479 S2).
     assert rel == ["q-system/.q-system/scripts/com.kipi.lessons-drift.plist",
+                   "q-system/.q-system/tests/test_founder_message_census.py",
                    "q-system/.q-system/tests/test_lessons_drift_report.py"], rel
 
 
@@ -278,5 +318,22 @@ def test_this_file_runs_its_own_tests_under_python3():
     assert none.returncode != 0
 
 
+
+def test_a_week_with_no_drift_files_nothing_and_exits_zero(tmp_path, monkeypatch):
+    """ASK-4479 S2: on Sana's queue a weekly "no drift" ticket is noise, and an open
+    ticket that says nothing is how a queue stops being read. Owed is drift or an
+    unreadable input; a clean week is silent and still exits 0."""
+    root, hub = _fixture(tmp_path)
+    m = _mod()
+    calls = []
+    out = m.run(root=root, deliver=lambda msg: calls.append(msg) or {"delivered": True}, dry_run=False,
+                trigger="launchd")
+    assert calls == [] and out["delivery"]["skipped"] is True, out
+    assert "nothing to file" in out["delivery"]["reason"]
+    monkeypatch.setenv("KIPI_TRIGGER", "launchd")
+    assert m.main(["--root", str(root)], deliver=lambda msg: {"delivered": False}) == 0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q", *sys.argv[1:]]))
+

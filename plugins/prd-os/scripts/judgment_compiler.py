@@ -62,6 +62,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from config import Config, ConfigError, load as load_config  # noqa: E402
+import ledger_fragments  # noqa: E402
 
 RECEIPT_SCHEMA_VERSION = 1
 # 1 -> 2 (ASK-1886). The packet's FIELD SET is unchanged -- the readable text is
@@ -810,15 +811,14 @@ def _read_findings(path: Path) -> list[dict]:
 def _assemble_remediation(cfg: Config, prd_id: str, finding_id: str,
                           missing: list[str]) -> list[dict]:
     path = cfg.receipts_path
-    if not path.is_file():
+    if not ledger_fragments.has_rows(path):
         return []
-    rel = os.path.relpath(path, cfg.repo_root)
     rows = []
     try:
-        for line_number, raw in enumerate(
-                path.read_text(encoding="utf-8").splitlines(), 1):
+        for source, line_number, raw in ledger_fragments.iter_lines(path):
             if not raw.strip():
                 continue
+            rel = os.path.relpath(source, cfg.repo_root)
             record = json.loads(raw)
             if record.get("prd_id") == prd_id and \
                     record.get("finding_id") == finding_id:
@@ -1366,9 +1366,9 @@ def _resolve_one_ref(cfg: Config, kind: str, value: str) -> str | None:
         known = {r.get("receipt_id") for r in read_ledger(ledger_path(cfg))}
         return None if value in known else "no such judgment receipt"
     if kind == "receipt":
-        if not cfg.receipts_path.is_file():
+        if not ledger_fragments.has_rows(cfg.receipts_path):
             return "no receipts ledger exists"
-        for raw in cfg.receipts_path.read_text(encoding="utf-8").splitlines():
+        for _src, _n, raw in ledger_fragments.iter_lines(cfg.receipts_path):
             if raw.strip() and json.loads(raw).get("issue_id") == value:
                 return None
         return "no remediation receipt for that issue"
@@ -2255,7 +2255,23 @@ def _judge_argv(model: str) -> list[str]:
     # which is a permission ALLOWLIST and does not remove availability -- the
     # judge kept its tools and the paired test asserted the wrong flag, so the
     # test encoded the bug instead of catching it (Codex, PR #103 round 1).
-    return ["claude", "-p", "--model", model, "--tools", ""]
+    #
+    # ASK-6022: `--tools ""` does NOT stop MCP. claude.ai connectors arrive from
+    # the login and were sent in full on every judge run: first request 763,955
+    # tokens measured 2026-11-30 (583k mean over 64 transcripts in the chief
+    # worktrees/learned-to-fleet project dir; this judge is what runs there).
+    # The judge calls no MCP tool and no skill, so strict MCP with an empty
+    # config and no slash commands cut the same call to 40,942.
+    #
+    # Round 2 (PR #954 review): `--setting-sources ""` loads no user, project
+    # or local settings. Without it the project's UserPromptSubmit hooks fire
+    # on `claude -p` and put 10,108 chars of out-of-packet context into a
+    # prompt this module promises is a closed world. `--no-session-persistence`
+    # stops each run leaving a transcript (64 runs = 225 MB, never read back).
+    return ["claude", "-p", "--model", model, "--tools", "",
+            "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+            "--disable-slash-commands", "--setting-sources", "",
+            "--no-session-persistence"]
 
 
 # --- The judge's view of the world: ONE constructor -------------------------
@@ -2657,6 +2673,46 @@ def _subscription_env():
     return {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
 
 
+_FAILOVER_REL = "q-system/.q-system/scripts/claude_failover.py"
+
+
+class _BareSpawn:
+    """claude_failover.run's signature over plain subprocess.run, for a tree without it."""
+
+    @staticmethod
+    def run(argv, *, caller=None, **kw):
+        kw.pop("env", None)  # subscription only, whatever the caller handed in
+        return subprocess.run(argv, env=_subscription_env(), **kw)
+
+
+def _judge_failover(cfg: Config | None):
+    """The judge's spawn module: the kipi login failover when this tree carries it.
+    Returned as a module and called as `claude_failover.run(...)`, the name the
+    subscription-only guard and the login census both read.
+
+    why (ASK-6053, RULE-2026-11-30-S): the judge rides a subscription login, and a weekly
+    limit on one login failed all JUDGE_MAX_ATTEMPTS while the other login had usage
+    left. The failover lives in q-system, which this plugin cannot import by name, so it
+    is loaded by path, the way prd_runner loads spillover-linear-check.py. A repo with no
+    q-system has no second login wiring to use: that run is the bare spawn and says so.
+    """
+    import importlib.util
+    roots = [Path(cfg.repo_root)] if cfg is not None else []
+    if os.environ.get("CLAUDE_PROJECT_DIR"):
+        roots.append(Path(os.environ["CLAUDE_PROJECT_DIR"]))
+    roots.append(Path(__file__).resolve().parents[3])
+    for root in roots:
+        path = root / _FAILOVER_REL
+        if path.is_file():
+            spec = importlib.util.spec_from_file_location("claude_failover", path)
+            claude_failover = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(claude_failover)
+            return claude_failover
+    sys.stderr.write("judgment_compiler: no %s in this tree -- no login failover\n"
+                     % _FAILOVER_REL)
+    return _BareSpawn
+
+
 def run_judge(packet: dict, *, model: str, cfg: Config | None = None) -> dict:
     """Run the judge; the `validate_judge_output` validator and its pytest
     cases are the executable blockers on everything this docstring claims.
@@ -2682,10 +2738,12 @@ def run_judge(packet: dict, *, model: str, cfg: Config | None = None) -> dict:
     override = os.environ.get("KIPI_JUDGE_CMD")
     argv = shlex.split(override) if override else _judge_argv(model)
     failures = []
+    claude_failover = _judge_failover(cfg)
     for attempt in range(1, JUDGE_MAX_ATTEMPTS + 1):
         try:
-            proc = subprocess.run(argv, input=prompt, capture_output=True,
-                                  text=True, timeout=300, env=_subscription_env())
+            proc = claude_failover.run(argv, input=prompt, capture_output=True,
+                                       text=True, timeout=300, env=_subscription_env(),
+                                       caller="prd-os-judge")
         except (OSError, subprocess.TimeoutExpired) as exc:
             failures.append(f"attempt {attempt}: invocation failed: {exc}")
             continue

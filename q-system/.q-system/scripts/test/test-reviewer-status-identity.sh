@@ -24,6 +24,12 @@
 # changes.md, a live 8-minute review of PR #74), and a stub `gh` that logs the
 # GH_TOKEN each call carried. Never the live API.
 set -uo pipefail
+# NOT A BILLING TEST (ASK-4311). This suite stubs `claude` on PATH and tests its
+# own subject, so its runs take the plan path: KIPI_FLEET_API_KEYS=0 makes the
+# worker, the reviewer and the dispatcher call `env -u ANTHROPIC_API_KEY claude`
+# exactly as before the fleet door. The door has its own suites
+# (test_fleet_api_credit.py, test-dispatch-api-key-gate.sh, test-worker-usage-brake.sh).
+export KIPI_FLEET_API_KEYS=0
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 SRC_DIR="$ROOT/q-system/.q-system/scripts"
@@ -52,8 +58,14 @@ mkdir -p "$WORK/skel/q-system/.q-system/scripts"
 git init -q "$WORK/skel"
 git -C "$WORK/skel" config "url.$WORK/origin-.insteadOf" "https://github.com/owner/"
 cp "$SRC_DIR/pr-review-agent.sh" "$SRC_DIR/pr-verdict-lib.sh" "$SRC_DIR/repo-slug-lib.sh" \
-   "$SRC_DIR/env-failure-lib.sh" "$SRC_DIR/reviewer-token-lib.sh" \
+   "$SRC_DIR/env-failure-lib.sh" "$SRC_DIR/reviewer-token-lib.sh" "$SRC_DIR/review-lean-lib.sh" \
    "$WORK/skel/q-system/.q-system/scripts/"
+# The round limit is 3 and nothing in the environment moves it (ASK-6627). This suite needs more
+# rounds on one head, so its OWN fixture skeleton carries a helper that always allows. The real
+# helper and the cap have their own suites (test-review-round-cap.sh, test_review_cap_bypass.py).
+printf '%s\n' '#!/usr/bin/env python3' 'import sys' \
+  'print({"allow": 99, "count": 0}.get(sys.argv[1], ""))' \
+  > "$WORK/skel/q-system/.q-system/scripts/review-rounds.py"
 G -C "$WORK/skel" add -A; G -C "$WORK/skel" commit -q -m "c1"
 git -C "$WORK/skel" branch -M main
 git -C "$WORK/skel" remote add origin "https://github.com/owner/homerepo.git"
@@ -89,7 +101,7 @@ run_agent() {  # run_agent <out> [VAR=value ...]
   local out="$1"; shift
   : > "$GH_LOG"
   ( cd "$WORK/skel" \
-    && env HOME="$WORK/home" KIPI_STATE_DIR="$WORK/state" KIPI_NOTIFY="/usr/bin/true" KIPI_REVIEW_MAX_ROUNDS=99 \
+    && env HOME="$WORK/home" KIPI_STATE_DIR="$WORK/state" KIPI_NOTIFY="/usr/bin/true" \
        "$@" bash "$AGENT" 42 --issue ASK-AAA --post ) >"$out" 2>&1
   RC=$?
 }

@@ -69,16 +69,18 @@ def _rows(reg):
                 yield e
 
 
-def registry_facts(registry_path: str, target_repo: str | None = None) -> dict:
+def registry_facts(registry_path: str, target_repo: str | None = None,
+                   overlay_path: str | None = None) -> dict:
     """Read the registry once and answer both reachability questions.
 
-    Returns ``{"name", "local_repos", "ok", "skeleton_project"}``.
+    Returns ``{"name", "local_repos", "ok", "skeleton_project", "repo_routes"}``.
 
     * ``name`` -- the board project of the row whose path IS ``target_repo``, or
       "" when no row matches. The caller decides the fallback; deriving one here
       would hide "no row claims this checkout" behind a basename guess.
     * ``local_repos`` -- one row per board project whose directory exists here,
-      sorted, carrying the path and the pinned dispatch remote. The remote
+      sorted, carrying the path and the pinned dispatch remote (``dispatch.expected_remote``;
+      for the skeleton row only, its top-level ``remote``). The remote
       travels WITH the row because repo-preflight needs it and re-reading the
       registry to find it is the second reader ASK-729 refused to add.
     * ``ok`` -- False when the registry could not be read or parsed. Callers MUST
@@ -104,8 +106,55 @@ def registry_facts(registry_path: str, target_repo: str | None = None) -> dict:
             name = proj
         if proj and os.path.isdir(path):
             dispatch = e.get("dispatch") if isinstance(e.get("dispatch"), dict) else {}
+            # SKELETON ONLY: its row pins the remote under a top-level `remote`
+            # (ASK-6627). Reading just dispatch.expected_remote sent the home repo to
+            # repo-preflight with no remote: 297 issues reported REFUSED on
+            # remote,credentials,branch-protection while the dispatcher enters it.
+            # An instance row's top-level remote is not a dispatch consent, so no
+            # other row gets this fallback.
+            is_skel = isinstance(reg, dict) and e is reg.get("skeleton")
             local.append({"project": proj, "path": path,
-                          "remote": dispatch.get("expected_remote") or ""})
+                          "remote": dispatch.get("expected_remote")
+                          or (e.get("remote") if is_skel else "") or ""})
+    # THE PRIVATE OVERLAY (ASK-3526, KIPI_DISPATCH_TARGETS in kipi-dispatch.sh)
+    # pins the remotes of client repos outside this public repo. An opted-in
+    # overlay row supplies the remote for a checkout the registry already lists,
+    # or adds a checkout the registry does not carry. Without this, the worker
+    # would preflight a client repo with no pin and report it refused on
+    # "remote" while the dispatcher enters it. Unreadable adds nothing.
+    routes = repo_routes(reg)
+    if ok and overlay_path:
+        try:
+            with open(overlay_path) as fh:
+                ov = json.load(fh)
+        except Exception:
+            ov = {}
+        by_real = {os.path.realpath(r["path"]): r for r in local}
+        # Same rule as fleet_candidates: a recorded OFF in the public registry
+        # is not switched on from the overlay, compared by realpath.
+        off = {os.path.realpath(e["path"]) for e in _rows(reg) if e.get("path")
+               and isinstance(e.get("dispatch"), dict) and e["dispatch"].get("enabled") is False}
+        for e in _rows({"instances": ov.get("instances", [])} if isinstance(ov, dict) else []):
+            d = e.get("dispatch") if isinstance(e.get("dispatch"), dict) else {}
+            path = e.get("path")
+            if not path or d.get("enabled") is not True or not d.get("expected_remote"):
+                continue
+            real = os.path.realpath(path)
+            if real in off:
+                continue
+            if skel and not name and real == skel:
+                name = linear_project(e)
+            # A Repo: line naming an overlay-only client repo must route to it,
+            # not fall to unreachable while its checkout sits on disk (ASK-5296).
+            if linear_project(e):
+                for alias in _repo_aliases(e):
+                    routes.setdefault(alias, linear_project(e))
+            row = by_real.get(real)
+            if row is not None:
+                row["remote"] = row["remote"] or d["expected_remote"]
+            elif linear_project(e) and os.path.isdir(path):
+                local.append({"project": linear_project(e), "path": path,
+                              "remote": d["expected_remote"]})
     local.sort(key=lambda r: r["project"])
 
     skel_row = reg.get("skeleton") if isinstance(reg, dict) else None
@@ -114,7 +163,79 @@ def registry_facts(registry_path: str, target_repo: str | None = None) -> dict:
         "local_repos": local,
         "ok": ok,
         "skeleton_project": linear_project(skel_row) if isinstance(skel_row, dict) else "",
+        "repo_routes": routes,
     }
+
+
+# ROUTE BY THE DOR'S Repo: LINE (ASK-5296, sp-2ee8bfa2, sp-7f07a59e). Dispatch
+# routed on the Linear project alone. ASK-4943 said "Repo: kipi-system" in its DoR,
+# sat on a project that maps to ktlyst-saas-product, and got a ktlyst worktree; so
+# did ASK-5041 and ASK-5085. Three dispatches spent, zero diffs, and the agent was
+# the first thing to notice. The Repo: line is the routing signal because it is the
+# only one that discriminates: inferring the repo from allowed-file paths cannot,
+# since q-system/.q-system/scripts/* exists in every instance checkout too.
+def _repo_aliases(e: dict) -> list:
+    """Every spelling a DoR author uses for this row: board name, row name, dir, remote."""
+    out = [linear_project(e), e.get("name") or ""]
+    path = (e.get("path") or "").rstrip("/")
+    if path:
+        out.append(os.path.basename(path))
+    dispatch = e.get("dispatch") if isinstance(e.get("dispatch"), dict) else {}
+    for remote in (e.get("remote"), dispatch.get("expected_remote")):
+        if isinstance(remote, str) and remote.strip():
+            tail = remote.strip().rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+            out.append(tail[:-4] if tail.endswith(".git") else tail)
+    return [a.strip().lower() for a in out if a and a.strip()]
+
+
+def repo_routes(reg) -> dict:
+    """Lower-cased repo alias -> board project. The skeleton is read first and the
+    first row to claim an alias keeps it, so a collision never moves home work."""
+    routes = {}
+    for e in _rows(reg):
+        proj = linear_project(e)
+        if not proj:
+            continue
+        for alias in _repo_aliases(e):
+            routes.setdefault(alias, proj)
+    return routes
+
+
+_TOKEN_TRIM = "*_`'\".,;:()[]<>"
+
+
+def repo_line(description) -> str:
+    """The repo a DoR names on a line of its own starting with Repo:, or "".
+
+    Line-anchored on purpose: prose that mentions a Repo: line mid-sentence (this
+    very defect's DoR quotes one in a table) must not route anything.
+    """
+    for line in (description or "").splitlines():
+        s = line.strip().lstrip("*_`>-# ").strip()
+        if s[:5].lower() != "repo:":
+            continue
+        words = s[5:].strip().strip(_TOKEN_TRIM).split()
+        token = words[0].strip(_TOKEN_TRIM) if words else ""
+        # A URL, an owner/repo slug or a git@host:owner/repo remote all name the
+        # repo by their last segment. Kept verbatim, the home repo spelled as a URL
+        # fell into UNREACHABLE in every checkout (PR #1161 review, minor 3).
+        token = token.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+        return token[:-4] if token.lower().endswith(".git") else token
+    return ""
+
+
+def route_project(description, board_project, routes) -> str:
+    """The board project an issue should be dispatched under.
+
+    No Repo: line -> the board project, unchanged (today's behaviour). A Repo: line
+    naming a registry row -> that row's board project. A Repo: line naming a repo
+    the registry does not know -> the name itself, so it lands in the worker's
+    EXISTING unreachable bucket naming the repo needed, never in a wrong worktree.
+    """
+    token = repo_line(description)
+    if not token:
+        return board_project
+    return (routes or {}).get(token.lower()) or token
 
 
 def local_by_project(facts: dict) -> dict:
@@ -130,6 +251,13 @@ def default_registry_path() -> str:
     reading it relative to an instance would fall through to unreadable and
     report UNKNOWN -- which is why `ok` is carried at all.
     """
+    # KIPI_INSTANCE_REGISTRY first (ASK-7062): kipi-job-pinned.sh sets it only for a job
+    # whose template opts in, so a pinned registry reader sees the primary checkout's
+    # machine-local rows. Unset everywhere else, so stall-sweep and the router keep
+    # reading the same tree copy the pinned dispatcher reads.
+    override = os.environ.get("KIPI_INSTANCE_REGISTRY")
+    if override:
+        return override
     env = os.environ.get("KIPI_SKEL")
     if env:
         return os.path.join(env, "instance-registry.json")

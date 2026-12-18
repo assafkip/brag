@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The review round cap: past KIPI_REVIEW_MAX_ROUNDS (default 3) reviews of one
+# Holds memory note token-waste-loops-get-a-code-cap (ASK-7149): a model loop past its round cap is refused in code.
+# The review round cap: past 3 usable reviews of one piece of work
 # PR, pr-review-agent.sh must refuse to call the model at all.
 #
 # THE DEFECT. Every call ran a full model review and nothing bounded the count
@@ -15,7 +16,15 @@
 #
 # Isolation: HOME, KIPI_STATE_DIR, the repo, `gh` and `claude` are fixtures in
 # a mktemp dir. No live PR is read and no model is spent.
+# Holds memory note `i-raised-the-review-cap-and-it-churned-all-day` (ASK-7149): the cap
+# is never raised by an env var; at the cap, merge or file the findings and stop.
 set -uo pipefail
+# NOT A BILLING TEST (ASK-4311). This suite stubs `claude` on PATH and tests its
+# own subject, so its runs take the plan path: KIPI_FLEET_API_KEYS=0 makes the
+# worker, the reviewer and the dispatcher call `env -u ANTHROPIC_API_KEY claude`
+# exactly as before the fleet door. The door has its own suites
+# (test_fleet_api_credit.py, test-dispatch-api-key-gate.sh, test-worker-usage-brake.sh).
+export KIPI_FLEET_API_KEYS=0
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 SRC_DIR="$ROOT/q-system/.q-system/scripts"
@@ -28,6 +37,10 @@ ok()   { PASS=$((PASS + 1)); echo "  ok: $1"; }
 REAL_GIT="$(command -v git)" || fail "git not on PATH"
 
 WORK="$(mktemp -d)"
+# THE LANE RULE READS NOTHING LIVE HERE (ASK-4095): an empty ticket table and
+# lanes dir, so no run reaches Linear or the real ~/.config/kipi/lanes.
+printf '{}' > "$WORK/lane-tickets.json"; mkdir -p "$WORK/lanes"
+export KIPI_LANE_TICKETS="$WORK/lane-tickets.json" KIPI_LANES_DIR="$WORK/lanes"
 trap 'rm -rf "$WORK"' EXIT
 unset KIPI_TARGET_REPO KIPI_REVIEW_ENGINE KIPI_REVIEW_PRIMARY_ENGINE KIPI_REVIEW_MAX_ROUNDS 2>/dev/null || true
 
@@ -38,7 +51,8 @@ mkdir -p "$WORK/skel/q-system/.q-system/scripts"
 git init -q "$WORK/skel"
 echo "code" > "$WORK/skel/FILE.txt"
 cp "$SRC_DIR/pr-review-agent.sh" "$SRC_DIR/pr-verdict-lib.sh" "$SRC_DIR/repo-slug-lib.sh" \
-   "$SRC_DIR/env-failure-lib.sh" "$SRC_DIR/reviewer-token-lib.sh" \
+   "$SRC_DIR/env-failure-lib.sh" "$SRC_DIR/reviewer-token-lib.sh" "$SRC_DIR/review-lean-lib.sh" \
+   "$SRC_DIR/review-rounds.py" \
    "$WORK/skel/q-system/.q-system/scripts/"
 G -C "$WORK/skel" add -A; G -C "$WORK/skel" commit -q -m "control code"
 git -C "$WORK/skel" branch -M main
@@ -51,6 +65,7 @@ cat > "$STUB/gh" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$GH_LOG"
 case "\$*" in
+  *"pr view"*"headRefName,title"*) printf '%s\t%s\n' "sana/ask-9-work" "ASK-9 the work" ;;
   *"pr view"*"headRefOid"*) printf '%s\t%s\n' "$SHA" "a PR title" ;;
   *"pr diff"*)              echo "diff --git a/FILE.txt b/FILE.txt" ;;
   *"pr comment"*)           [ -s "$WORK/comment-fails" ] && exit 1; echo "https://github.com/example-owner/example-repo/pull/1#issuecomment-1" ;;
@@ -92,11 +107,18 @@ exit 0
 EOF
 chmod +x "$STUB/notify"
 calls() { wc -l <"$CLAUDE_LOG" | tr -d ' '; }
+# The cap-ladder kick (ASK-5788), a stub: a test never starts the live job.
+KICK_LOG="$WORK/kick.txt"; : > "$KICK_LOG"
+printf '#!/usr/bin/env bash\necho kick >> "%s"\n' "$KICK_LOG" > "$STUB/kick"; chmod +x "$STUB/kick"
+export KIPI_CAP_LADDER_KICK="$STUB/kick"
+kicks() { wc -l <"$KICK_LOG" | tr -d ' '; }
 run_reviewer() {  # run_reviewer <out-file> [extra args...]
   local out="$1"; shift
+  # --full: every run here re-reviews one fixture head, which the default
+  # now answers from the record with no model call (ASK-6052).
   ( cd "$WORK/skel" \
     && HOME="$WORK/home" KIPI_STATE_DIR="$WORK/state" KIPI_NOTIFY="$STUB/notify" \
-       bash "$AGENT" 1 --engine claude "$@" ) >"$out" 2>&1
+       bash "$AGENT" 1 --engine claude --full "$@" ) >"$out" 2>&1
   echo $? > "$out.rc"
 }
 
@@ -117,7 +139,16 @@ for n in 1 2 3; do
   [ "$after" = "$((before + 1))" ] \
     || fail "round $n made $((after - before)) model calls, expected 1 (the stub is not the dispatched engine, so every count below is vacuous):
 $(tail -20 "$WORK/r$n.out")"
+  if [ "$n" -lt 3 ] && [ "$(kicks)" != "0" ]; then fail "round $n kicked cap-ladder before the last round"; fi
+  # usable_round counts real reviews only; `round` counted the two blips (PR #913 round 1, finding 1).
+  _rec="$(find "$WORK" -name '*pr-1.verdict.json' -not -path '*/codex/*' | head -1)"
+  _ur="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("usable_round"))' "$_rec" 2>/dev/null)"
+  [ "$_ur" = "$n" ] || fail "round $n wrote usable_round=$_ur in ${_rec:-no record}, expected $n"
 done
+[ "$(kicks)" = "1" ] || fail "round 3 ended REQUEST CHANGES and kicked cap-ladder $(kicks) time(s), expected 1:
+$(tail -20 "$WORK/r3.out")"
+ok "round 3 without an approval kicks cap-ladder once; rounds 1-2 do not"
+: > "$KICK_LOG"
 ok "positive control: rounds 1-3 each called the model once ($(calls) calls)"
 
 # Round 4: the cap.
@@ -136,7 +167,7 @@ ok "round 4 exited 0"
 
 grep -q 'pr comment' "$GH_LOG" || fail "round 4 posted no PR comment:
 $(cat "$GH_LOG")"
-grep -q 'review cap reached (3); needs a human decision' "$WORK/r4.out" \
+grep -q 'review cap reached (3); cap-ladder.py takes this PR (woken when the cap is first hit, else its 2h run)' "$WORK/r4.out" \
   || fail "round 4 output does not carry the cap message:
 $(tail -20 "$WORK/r4.out")"
 ok "round 4 posted the cap comment"
@@ -148,10 +179,16 @@ grep "statuses/$SHA" "$GH_LOG" | grep -q 'context=kipi/reviewer-approved' \
   || fail "the pending status is not on kipi/reviewer-approved"
 ok "round 4 set kipi/reviewer-approved=pending on the head sha"
 
-[ "$(grep -c 'review round cap' "$NOTIFY_LOG")" = "1" ] \
-  || fail "the cap did not alert the engineering queue exactly once:
+# THE MARKER IS THE HAND-OFF, AND NOTHING PAGES (ASK-3824). The cap used to file
+# a ticket into a 1054-deep alert lane asking a person to "decide merge, rework
+# or close"; cap-ladder.py now reads this marker on the open PR and moves it on.
+MARKS="$(find "$WORK/home" -name '.round-cap-*')"
+[ -n "$MARKS" ] || fail "round 4 left no cap marker, so cap-ladder.py cannot see this cap"
+[ -s "$NOTIFY_LOG" ] && fail "the cap still filed a ticket; cap-ladder.py owns it now:
 $(cat "$NOTIFY_LOG")"
-ok "round 4 alerted the engineering queue once"
+ok "round 4 left the marker cap-ladder.py reads, and filed no ticket"
+[ "$(kicks)" = "1" ] || fail "the round-4 refusal that wrote the marker kicked cap-ladder $(kicks) time(s), expected 1"
+ok "the refusal that writes the marker kicks cap-ladder"
 
 # Round 5: still capped, still 0 calls, and the comment is not repeated.
 : > "$GH_LOG"
@@ -159,55 +196,21 @@ before="$(calls)"
 run_reviewer "$WORK/r5.out" --post
 [ "$(calls)" = "$before" ] || fail "round 5 called the model past the cap"
 grep -q 'pr comment' "$GH_LOG" && fail "round 5 posted the cap comment again; it must be posted once per PR"
-[ "$(grep -c 'review round cap' "$NOTIFY_LOG")" = "1" ] || fail "round 5 alerted again"
-ok "round 5: 0 model calls, no repeat comment or alert"
+[ -s "$NOTIFY_LOG" ] && fail "round 5 paged"
+ok "round 5: 0 model calls, no repeat comment, no page"
 
-# The ticket must survive alert-to-linear's dedup PER PR. Its fingerprint strips
-# every digit, so a bare "PR #1" and "PR #2" were one ticket and a second capped
-# PR only bumped the first one's counter (PR #501 review).
-grep -q 'PR #1 (ref pr-b)' "$NOTIFY_LOG" || fail "the cap ticket does not carry the PR as letters:
-$(cat "$NOTIFY_LOG")"
-A2L="$ROOT/q-system/.q-system/scripts/alert-to-linear.py"  # fable-discipline-lint-skip: loads fingerprint() only; main() never runs, nothing is filed
-python3 - "$A2L" "$(grep 'review round cap' "$NOTIFY_LOG")" <<'PY' \
-  || fail "two capped PRs share one alert fingerprint, so the second never files a ticket"
-import importlib.util, sys
-spec = importlib.util.spec_from_file_location("a2l", sys.argv[1]); m = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(m)
-one = sys.argv[2]; two = one.replace("PR #1 (ref pr-b)", "PR #2 (ref pr-c)")
-sys.exit(0 if two != one and m.fingerprint(one) != m.fingerprint(two) else 1)
-PY
-ok "two capped PRs file two tickets"
-
-# A failed cap comment must not re-fire the ticket on every later call: the
-# marker used to be written only when the comment succeeded.
-MARKS="$(find "$WORK/home" -name '.round-cap-*')"
-[ -n "$MARKS" ] || fail "no cap marker found under the fixture HOME, so this case is vacuous"
+# A failed cap comment must not re-fire on every later call: the marker goes
+# down before the comment, so the second call finds it and stays quiet.
 for _m in $MARKS; do rm -f "$_m"; done
-echo 1 > "$WORK/comment-fails"; tickets="$(grep -c 'review round cap' "$NOTIFY_LOG")"
+echo 1 > "$WORK/comment-fails"; : > "$GH_LOG"
 run_reviewer "$WORK/r5d.out" --post
 run_reviewer "$WORK/r5e.out" --post
 : > "$WORK/comment-fails"
-[ "$(grep -c 'review round cap' "$NOTIFY_LOG")" = "$((tickets + 1))" ] \
-  || fail "a failed cap comment re-fired the ticket (or none filed):
-$(cat "$NOTIFY_LOG")"
-ok "a failed cap comment files one ticket, never a retry"
-
-# A failed cap ticket is retried ONCE, then logged and dropped (ASK-2428): the
-# pending status takes the PR out of review-redrive, so one Linear blip must not
-# leave it with no signal, and a dead sink must not be hammered.
-for _m in $(find "$WORK/home" -name '.round-cap-*'); do rm -f "$_m"; done
-echo 1 > "$WORK/notify-fails"; tickets="$(grep -c 'review round cap' "$NOTIFY_LOG")"
-run_reviewer "$WORK/r5f.out" --post
-[ "$(grep -c 'review round cap' "$NOTIFY_LOG")" = "$((tickets + 2))" ] \
-  || fail "a failed cap ticket was not tried exactly twice (send + one retry):
-$(cat "$NOTIFY_LOG")"
-grep -q 'after one retry; giving up' "$WORK/r5f.out" || fail "the given-up ticket was not logged:
-$(tail -20 "$WORK/r5f.out")"
-run_reviewer "$WORK/r5g.out" --post
-[ "$(grep -c 'review round cap' "$NOTIFY_LOG")" = "$((tickets + 2))" ] \
-  || fail "a later call re-tried the given-up ticket"
-: > "$WORK/notify-fails"
-ok "a failed cap ticket: one retry, logged, then never again"
+[ "$(grep -c 'pr comment' "$GH_LOG")" = "1" ] \
+  || fail "a failed cap comment was retried on a later call (or never tried):
+$(cat "$GH_LOG")"
+[ -n "$(find "$WORK/home" -name '.round-cap-*')" ] || fail "a failed comment left no marker for cap-ladder.py"
+ok "a failed cap comment is tried once and the marker still lands"
 
 # An approved sha is never downgraded by the cap (PR review round 1, major 2).
 echo success > "$WORK/cur-state"; : > "$GH_LOG"
@@ -231,12 +234,47 @@ $(cat "$GH_LOG")"
 : > "$WORK/read-fails"
 ok "a failed status read: 0 model calls, status left untouched"
 
-# The env var moves the cap: at 5, the next run reaches the model again.
+# ASK-6627, bypass 1: the env var NO LONGER moves the cap. An agent set it to 4 to finish PR
+# #1210. Red on the old line `MAX_ROUNDS="${KIPI_REVIEW_MAX_ROUNDS:-3}"`: it called the model.
 before="$(calls)"
 KIPI_REVIEW_MAX_ROUNDS=5 run_reviewer "$WORK/r6.out" --post
-[ "$(calls)" = "$((before + 1))" ] \
-  || fail "KIPI_REVIEW_MAX_ROUNDS=5 did not lift the cap for round 4:
+[ "$(calls)" = "$before" ] \
+  || fail "KIPI_REVIEW_MAX_ROUNDS=5 lifted the cap; an agent's shell can raise it:
 $(tail -20 "$WORK/r6.out")"
-ok "KIPI_REVIEW_MAX_ROUNDS raises the cap"
+ok "KIPI_REVIEW_MAX_ROUNDS=5 does not lift the cap"
+
+# Bypass 2: a SUCCESSOR PR for the same work inherits the count. PR 2 has no review file of
+# its own, and the capped PR's marker is renamed the way the agent renamed it. The ledger
+# rows rounds 1-3 wrote (issue ASK-9, branch sana/ask-9-work) are what hold it.
+_rows="$(wc -l < "$WORK/home/.config/kipi/pr-reviews/.work-rounds.jsonl" | tr -d ' ')"
+[ "$_rows" = "3" ] || fail "rounds 1-3 left $_rows work-round rows, expected 3 (blips must not count)"
+for _m in "$WORK"/home/.config/kipi/pr-reviews/.round-cap-*; do mv "$_m" "$(dirname "$_m")/.overridden-$(basename "$_m")"; done
+before="$(calls)"
+( cd "$WORK/skel" && HOME="$WORK/home" KIPI_STATE_DIR="$WORK/state" KIPI_NOTIFY="$STUB/notify" \
+    bash "$AGENT" 2 --engine claude --full --post ) >"$WORK/succ.out" 2>&1
+[ "$(calls)" = "$before" ] \
+  || fail "a successor PR for the same work called the model; the count was per PR:
+$(tail -20 "$WORK/succ.out")"
+ok "a successor PR for the same issue and branch inherits the count (marker renamed, still 0 calls)"
+
+# The ladder's raise: ONE round, for exactly the next round, with the row in the ladder's own log.
+RR="$SRC_DIR/review-rounds.py"
+PRD_DIR="$WORK/home/.config/kipi/pr-reviews"
+LLOG="$WORK/home/.local/state/kipi/cap-ladder/raises.jsonl"
+# A forged file under the real name, with no row in the ladder's log.
+echo '{"by":"cap-ladder.py","slug":"example-owner/example-repo","pr":1,"at":"t1"}' > "$PRD_DIR/.round-raise-example-owner_example-repo-pr-1"
+before="$(calls)"
+run_reviewer "$WORK/r7.out" --post
+[ "$(calls)" = "$before" ] || fail "a raise file with no row in the ladder's log lifted the cap"
+SLUGKEY="example-owner/example-repo"
+python3 "$RR" raise --dir "$PRD_DIR" --slug "$SLUGKEY" --pr 1 --at t1 --ladder-log "$LLOG" >/dev/null
+before="$(calls)"
+run_reviewer "$WORK/r8.out" --post
+[ "$(calls)" = "$((before + 1))" ] || fail "the ladder's raise did not allow round 4:
+$(tail -20 "$WORK/r8.out")"
+before="$(calls)"; sleep 1
+run_reviewer "$WORK/r9.out" --post
+[ "$(calls)" = "$before" ] || fail "the raise was good for more than one round"
+ok "a ladder raise (file plus ladder-log row) allows exactly one more round; a bare file allows none"
 
 echo "PASS ($PASS checks) test-review-round-cap.sh"

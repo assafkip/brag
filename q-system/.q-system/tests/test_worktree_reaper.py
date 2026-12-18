@@ -5,6 +5,7 @@ The property that matters: a finished worktree goes, and a worktree holding
 anything that is not already safe elsewhere stays. Every case builds real git
 repos under tmp_path; `gh` is a stub on PATH; nothing touches a live checkout.
 """
+import hashlib
 import importlib.util
 import json
 import os
@@ -156,6 +157,7 @@ def test_the_status_check_does_not_make_an_idle_tree_look_touched(env):
     "~/.local/state/kipi/dispatch/kipi-system",   # kipi-dispatch-pinned.sh PINNED
     "~/.local/state/kipi/dispatch-checkout",
     "~/projects/kipi-scheduled",                  # the launchd jobs' checkout
+    "~/.local/state/kipi/jobs/com.kipi.pr-owner/kipi-system",   # a locked per-job pin (ASK-4650)
 ])
 def test_shipped_roots_never_reach_the_fleets_own_checkouts(machine_checkout):
     # These are detached at origin/main, so "already on main" would remove them.
@@ -265,3 +267,819 @@ def test_shipped_config_and_job_are_wired():
         matchers = {m["matcher"] for m in settings["hooks"]["PreToolUse"]
                     if any("worktree-disk-floor.py" in h["command"] for h in m["hooks"])}
         assert {"Bash", "EnterWorktree"} <= matchers, rel
+
+
+# --- ASK-4390 (disk 4.1 GB free, 2026-11-10) ----------------------------------
+# A dry run kept 167 of 168 trees. 27 of those read "not merged and no PR found"
+# while GitHub was unreachable, and 8 were review trees whose PR the lookup could
+# not see because a later push moved the PR head off the sha they were reviewed at.
+
+
+def _gh_says(env, body):
+    (env.tmp / "bin" / "gh").write_text("#!/bin/sh\n" + body)
+
+
+@pytest.mark.parametrize("gh_body", [
+    "echo 'TLS handshake timeout' >&2\nexit 1\n",   # the 2026-11-10 outage
+    "echo 'not json'\n",                            # exit 0, unreadable output
+])
+def test_a_failed_pr_lookup_is_its_own_keep_reason(env, capsys, gh_body):
+    wt = env.make("wip")
+    _gh_says(env, gh_body)
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert out["kept"][os.path.realpath(wt)] == "PR lookup failed"
+    assert out["pr_lookup_failed"] == 1
+    assert "pr_lookup_failed=1" in capsys.readouterr().out
+
+
+def _review_tree(env, n, key="acme_widget", fetched=True):
+    """A pr-review-agent.sh tree, review-trees/<key>__pr-<N>: detached at the head
+    it reviewed, which a later push to the PR left behind, so neither the PR's
+    headRefOid nor its branch name matches the tree. `fetched` puts that head on
+    refs/remotes/pr/<N>, as review_worktree does (pr-review-agent.sh update-ref)."""
+    root = env.tmp / "review-trees"
+    root.mkdir(exist_ok=True)
+    if str(root / "*") not in env.cfg["roots"]:
+        env.cfg["roots"].append(str(root / "*"))
+    wt = root / f"{key}__pr-{n}"
+    git(env.primary, "worktree", "add", "-q", "--detach", str(wt), "origin/main")
+    (wt / "reviewed.txt").write_text(str(n))
+    git(wt, "add", "reviewed.txt")
+    git(wt, "commit", "-qm", f"head reviewed for PR {n}")
+    if fetched:
+        git(env.primary, "update-ref", f"refs/remotes/pr/{n}", git(wt, "rev-parse", "HEAD"))
+    return wt
+
+
+def _pr(n, state):
+    return {"number": n, "state": state, "headRefName": "feat", "headRefOid": "later-push"}
+
+
+def test_review_tree_of_a_merged_pr_is_found_by_its_number(env):
+    wt = _review_tree(env, 12)
+    env.prs.write_text(json.dumps([_pr(12, "MERGED")]))
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert out["removed"] == [os.path.realpath(wt)]
+    assert not wt.exists()
+
+
+def test_review_tree_of_an_open_pr_is_kept(env):
+    wt = _review_tree(env, 12)
+    env.prs.write_text(json.dumps([_pr(12, "OPEN")]))
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert out["kept"][os.path.realpath(wt)] == "PR #12 is open"
+    assert wt.exists()
+
+
+def test_review_tree_is_kept_when_the_lookup_fails(env):
+    wt = _review_tree(env, 12)
+    _gh_says(env, "exit 1\n")
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert out["kept"][os.path.realpath(wt)] == "PR lookup failed"
+
+
+def test_review_tree_named_for_another_repo_does_not_borrow_its_number(env):
+    # The number in the name is only this repo's PR when the key is this repo's
+    # artifact_key; acme/other's PR 12 says nothing about acme/widget's PR 12.
+    wt = _review_tree(env, 12, key="acme_other")
+    env.prs.write_text(json.dumps([_pr(12, "MERGED")]))
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert out["kept"][os.path.realpath(wt)] == "not merged and no PR found"
+
+
+def test_a_live_review_lock_keeps_a_finished_review_tree(env):
+    wt = _review_tree(env, 12)
+    env.prs.write_text(json.dumps([_pr(12, "MERGED")]))
+    (wt.parent / (wt.name + ".lock")).write_text(str(os.getpid()))
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert out["kept"][os.path.realpath(wt)] == "a review run holds its lock"
+    assert wt.exists()
+
+
+def test_a_dead_review_lock_does_not_keep_it(env):
+    # release_wt_lock deletes the .lock on a clean exit, but a killed run leaves
+    # it: 114 of them named a dead PID on 2026-11-10. Only a live holder counts.
+    p = subprocess.Popen(["true"])
+    p.wait()
+    wt = _review_tree(env, 12)
+    env.prs.write_text(json.dumps([_pr(12, "CLOSED")]))
+    (wt.parent / (wt.name + ".lock")).write_text(str(p.pid))
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert out["removed"] == [os.path.realpath(wt)]
+
+
+# --- PR #731 round 1 review -------------------------------------------------
+
+@pytest.mark.parametrize("age_s,kept", [(0, True), (3600, False)])
+def test_an_empty_review_lock_counts_only_while_fresh(env, age_s, kept):
+    # Finding 2. acquire_wt_lock reads an empty lock as a claim mid-create and
+    # reclaims it once it stays empty, so it must not pin a merged tree forever.
+    wt = _review_tree(env, 12)
+    env.prs.write_text(json.dumps([_pr(12, "MERGED")]))
+    lock = wt.parent / (wt.name + ".lock")
+    lock.write_text("")
+    t = time.time() - age_s
+    os.utime(lock, (t, t))
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    if kept:
+        assert out["kept"][os.path.realpath(wt)] == "a review run holds its lock"
+    else:
+        assert out["removed"] == [os.path.realpath(wt)]
+
+
+def _gh_commit_api(env, api_body):
+    """gh stub: `gh api ...` runs api_body, anything else prints the PR list."""
+    _gh_says(env, f'if [ "$1" = api ]; then\n{api_body}\nfi\ncat \'{env.prs}\'\n')
+
+
+def test_a_review_tree_whose_head_is_on_no_remote_ref_is_kept(env):
+    # Round 1, finding 3. A detached tree has no branch ref to keep its commits,
+    # so "loses no commit" needs HEAD on a remote ref, or on GitHub itself.
+    wt = _review_tree(env, 12, fetched=False)
+    env.prs.write_text(json.dumps([_pr(12, "MERGED")]))
+    _gh_commit_api(env, "echo 'gh: No commit found for SHA (HTTP 422)' >&2\nexit 1")
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert out["kept"][os.path.realpath(wt)] == "detached HEAD is on no remote ref and not on GitHub"
+    assert wt.exists()
+
+
+def test_a_bailed_review_tree_whose_head_github_has_is_removed(env):
+    # Round 2, finding 1. _wt_bail deletes refs/remotes/pr/<N> and leaves the
+    # tree; its HEAD is a PR head GitHub keeps, so the remote-ref gate alone
+    # would keep it forever.
+    wt = _review_tree(env, 12, fetched=False)
+    env.prs.write_text(json.dumps([_pr(12, "MERGED")]))
+    _gh_commit_api(env, f"echo {git(wt, 'rev-parse', 'HEAD')}\nexit 0")
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert out["removed"] == [os.path.realpath(wt)]
+
+
+def test_a_failed_commit_lookup_keeps_the_tree_under_its_own_reason(env):
+    wt = _review_tree(env, 12, fetched=False)
+    env.prs.write_text(json.dumps([_pr(12, "MERGED")]))
+    _gh_commit_api(env, "echo 'TLS handshake timeout' >&2\nexit 1")
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert out["kept"][os.path.realpath(wt)] == "commit lookup failed"
+
+
+def test_a_failed_census_at_remove_time_is_not_called_a_process(env, monkeypatch):
+    # Round 2, finding 2: lsof failing at the per-tree re-check read as
+    # "a process is working in it" when nothing was.
+    wt = env.make("done", merged=True)
+    censuses = iter([[], None])
+    monkeypatch.setattr(mod, "held_dirs", lambda: next(censuses))
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert out["kept"][os.path.realpath(wt)] == "process census failed"
+    assert wt.exists()
+
+
+def test_a_removed_review_tree_loses_no_commit(env):
+    wt = _review_tree(env, 12)
+    head = git(wt, "rev-parse", "HEAD")
+    env.prs.write_text(json.dumps([_pr(12, "MERGED")]))
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert out["removed"] == [os.path.realpath(wt)]
+    assert git(env.primary, "for-each-ref", "--contains", head, "refs/remotes")
+
+
+AGENT = os.path.join(SCRIPTS, "pr-review-agent.sh")
+CLAIM = '_wt_lock_path=""; source "$1"; acquire_wt_lock "$2"; echo "$?"'
+
+
+def _real_acquire_wt_lock(tmp):
+    """acquire_wt_lock sliced from pr-review-agent.sh, as test-pr-review-reap-trees.sh
+    slices it: the reaper must agree with the review's OWN claim code."""
+    body = subprocess.run(["sed", "-n", "/^acquire_wt_lock() {/,/^}/p", AGENT],
+                          check=True, capture_output=True, text=True).stdout
+    assert body.startswith("acquire_wt_lock() {")
+    path = tmp / "lock.sh"
+    path.write_text(body)
+    return path
+
+
+def test_a_review_that_claims_before_the_remove_keeps_the_tree(env, monkeypatch):
+    # Finding 1. A review that claimed between the verdict and `git worktree
+    # remove` lost its tree. Here the REAL acquire_wt_lock claims it at that point
+    # and its shell stays alive, the way a running review does.
+    wt = _review_tree(env, 12)
+    env.prs.write_text(json.dumps([_pr(12, "MERGED")]))
+    lock_sh, rc = _real_acquire_wt_lock(env.tmp), env.tmp / "claim.rc"
+    real_claim, procs = mod._claim_review_tree, []
+
+    def review_claims_first(path):
+        procs.append(subprocess.Popen(
+            ["bash", "-c", CLAIM + ' > "$3"; sleep 30', "_", str(lock_sh), path, str(rc)]))
+        deadline = time.time() + 20
+        while not (rc.exists() and rc.read_text().strip()):
+            assert time.time() < deadline, "the review's claim never finished"
+            time.sleep(0.05)
+        assert rc.read_text().strip() == "0"   # the review won its claim
+        return real_claim(path)
+
+    monkeypatch.setattr(mod, "_claim_review_tree", review_claims_first)
+    try:
+        out = mod.run(env.cfg, apply=True, now=LATER)
+    finally:
+        for p in procs:
+            p.kill()
+            p.wait()
+    assert out["kept"][os.path.realpath(wt)] == "a review run holds its lock"
+    assert wt.exists()
+
+
+def test_a_review_arriving_after_the_reaper_claim_is_turned_away(env, monkeypatch):
+    wt = _review_tree(env, 12)
+    env.prs.write_text(json.dumps([_pr(12, "MERGED")]))
+    lock_sh, real_remove, seen = _real_acquire_wt_lock(env.tmp), mod.remove, {}
+
+    def late_review_then_remove(path, force=False):
+        r = subprocess.run(["bash", "-c", CLAIM, "_", str(lock_sh), path],
+                           capture_output=True, text=True)
+        seen["rc"] = r.stdout.strip()
+        return real_remove(path, force=force)
+
+    monkeypatch.setattr(mod, "remove", late_review_then_remove)
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert seen["rc"] == "2"   # acquire_wt_lock: busy, a live holder that is not it
+    assert out["removed"] == [os.path.realpath(wt)]
+    assert not (wt.parent / (wt.name + ".lock")).exists()   # the reaper released it
+
+
+@pytest.mark.parametrize("layout", [
+    "~/projects/kipi-system/worktrees/install-x",      # <repo>/worktrees/*
+    "~/projects/_worktrees/kipi-voicegate-3",          # shared _worktrees dir
+    "~/projects/kipi-system-worktrees/stall-chief",    # <repo>-worktrees/*
+])
+def test_every_layout_agents_cut_trees_in_is_a_root(layout):
+    # ASK-4650: the census found 6 clean merged trees under these three layouts that
+    # no root named, so the daily reaper never saw them and they sat for days.
+    import fnmatch
+    path = os.path.expanduser(layout)
+    roots = [os.path.expanduser(r) for r in mod.load_config()["roots"]]
+    # candidates() uses glob, where * never crosses a slash; fnmatch's does. Match depth too.
+    assert any(fnmatch.fnmatch(path, r) and path.count("/") == r.count("/") for r in roots)
+
+
+# ---- Salvage (ASK-6174) ----------------------------------------------------------
+# The 2026-12-01 sweep salvaged dirty trees once; three days later 13 were back
+# (5.5 GB). These pin the repeating version: work is saved and proven before a
+# tree goes, and every doubt keeps the tree. The second volume is a tmp dir that
+# the fixture reports as another device; one test runs the real device check.
+
+@pytest.fixture
+def salv(env, monkeypatch):
+    dest = env.tmp / "storage"
+    dest.mkdir()
+    real = mod._device
+    monkeypatch.setattr(mod, "_device",
+                        lambda p: -1 if os.path.realpath(p).startswith(str(dest)) else real(p))
+    env.cfg.update({"salvage_dir": str(dest), "salvage_idle_hours": 12,
+                    "salvage_max_mb": 5, "salvage_exclude": []})
+    env.dest = dest
+    return env
+
+
+def _dirty(env, name, merged=True):
+    wt = env.make(name, merged=merged)
+    (wt / "notes.md").write_text("unsaved work\n")
+    (wt / "a.txt").write_text("edited\n")
+    return wt
+
+
+def test_dirty_idle_tree_is_saved_then_removed_and_restores_from_the_bundle(salv):
+    wt = _dirty(salv, "dirty")
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert out["removed"] == [os.path.realpath(wt)] and not wt.exists()
+    row = json.loads((salv.dest / mod.SALVAGE_LOG).read_text().splitlines()[0])
+    assert git(salv.primary, "show", f"{row['ref']}:notes.md") == "unsaved work"
+    # The bundle alone, against a fresh clone of origin, gives the work back.
+    fresh = salv.tmp / "fresh"
+    subprocess.run(["git", "clone", "-q", str(salv.tmp / "origin.git"), str(fresh)], check=True)
+    git(fresh, "fetch", "-q", row["bundle"], f"{row['ref']}:{row['ref']}")
+    assert git(fresh, "show", f"{row['ref']}:a.txt") == "edited"
+
+
+def test_clean_unpushed_tree_with_no_pr_is_bundled_then_removed(salv):
+    wt = salv.make("lonely")   # committed, never pushed, no PR
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert out["removed"] == [os.path.realpath(wt)]
+    row = json.loads((salv.dest / mod.SALVAGE_LOG).read_text())
+    assert row["bundle"] and git(salv.primary, "show", f"{row['ref']}:lonely.txt") == "lonely"
+
+
+def test_salvage_is_off_without_a_salvage_dir(salv):
+    wt = _dirty(salv, "dirty")
+    del salv.cfg["salvage_dir"]
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert out["kept"][os.path.realpath(wt)] == mod.DIRTY and wt.exists()
+
+
+def test_a_keep_that_is_not_dirty_or_unpushed_is_never_salvaged(salv):
+    wt = salv.make("live")
+    git(salv.primary, "worktree", "lock", str(wt))
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert out["kept"][os.path.realpath(wt)] == "locked"
+
+
+def test_excluded_tree_is_kept(salv):
+    wt = _dirty(salv, "chief-x")
+    salv.cfg["salvage_exclude"] = [str(salv.roots / "chief*")]
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "excluded" in out["kept"][os.path.realpath(wt)] and wt.exists()
+
+
+def test_locked_dirty_tree_is_kept(salv):
+    wt = _dirty(salv, "dirty")
+    git(salv.primary, "worktree", "lock", str(wt))
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "locked or in use" in out["kept"][os.path.realpath(wt)] and wt.exists()
+
+
+def test_recently_edited_file_keeps_the_tree_even_when_git_is_idle(salv):
+    wt = _dirty(salv, "dirty")
+    gitdir = git(wt, "rev-parse", "--absolute-git-dir")
+    old = time.time() - 3 * 86400
+    for name in ("index", "HEAD", os.path.join("logs", "HEAD")):
+        os.utime(os.path.join(gitdir, name), (old, old))
+    out = mod.run(salv.cfg, apply=True, now=time.time())   # notes.md written just now
+    assert "salvage waits" in out["kept"][os.path.realpath(wt)] and wt.exists()
+
+
+def test_open_pr_keeps_a_dirty_tree(salv):
+    wt = _dirty(salv, "dirty", merged=False)
+    salv.prs.write_text(json.dumps([{"number": 988, "state": "OPEN", "headRefName": "dirty",
+                                     "headRefOid": "x"}]))
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "PR for it is open" in out["kept"][os.path.realpath(wt)] and wt.exists()
+
+
+def test_unmounted_salvage_dir_keeps_the_tree(salv):
+    wt = _dirty(salv, "dirty")
+    salv.cfg["salvage_dir"] = str(salv.tmp / "Volumes" / "Storage")   # not there
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "not mounted" in out["kept"][os.path.realpath(wt)] and wt.exists()
+    assert not (salv.tmp / "Volumes").exists()   # never created on the internal disk
+
+
+def test_salvage_dir_on_the_same_disk_keeps_the_tree(salv, monkeypatch):
+    monkeypatch.setattr(mod, "_device", lambda p: os.stat(p).st_dev)   # the real check
+    wt = _dirty(salv, "dirty")
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "same disk" in out["kept"][os.path.realpath(wt)] and wt.exists()
+
+
+def test_changed_files_over_the_cap_keep_the_tree(salv):
+    wt = _dirty(salv, "dirty")
+    (wt / "big.bin").write_bytes(b"x" * 6_000_000)   # cap is 5 MB
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "over salvage_max_mb" in out["kept"][os.path.realpath(wt)] and wt.exists()
+
+
+def test_a_write_during_salvage_keeps_the_tree(salv, monkeypatch):
+    wt = _dirty(salv, "dirty")
+    real = mod.salvage
+
+    def racing(tree, cfg, stamp):
+        rec = real(tree, cfg, stamp)
+        (wt / "late.md").write_text("an agent came back")
+        return rec
+
+    monkeypatch.setattr(mod, "salvage", racing)
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "changed during salvage" in out["kept"][os.path.realpath(wt)]
+    assert (wt / "late.md").exists()
+
+
+def test_shipped_salvage_dir_is_never_the_protected_archive(monkeypatch):
+    # The real name is a client name and this repo is public (ASK-7012), so the
+    # refusal is proven on a fixture digest, and the shipped config is checked
+    # through the same predicate the reaper uses.
+    cfg = mod.load_config()
+    assert cfg["salvage_dir"] and not mod._in_protected_archive(cfg["salvage_dir"])
+    fixture = "fixture-arch1"
+    monkeypatch.setattr(mod, "PROTECTED_ARCHIVE_SHA256",
+                        hashlib.sha256(fixture.encode()).hexdigest())
+    monkeypatch.setattr(mod, "PROTECTED_ARCHIVE_LEN", len(fixture))
+    dest, why = mod._salvage_target({"salvage_dir": "/Volumes/Storage/Fixture-Arch1/x"}, "/")
+    assert dest is None and "protected archive" in why
+    assert not mod._in_protected_archive("/Volumes/Storage/other/x")
+
+
+def test_a_bundle_that_fails_verify_keeps_the_tree(salv, monkeypatch):
+    wt = _dirty(salv, "dirty")
+    real = mod._git
+
+    def bad_verify(cwd, *args, **kw):
+        if args[:2] == ("bundle", "verify"):
+            return subprocess.CompletedProcess(args, 1, "", "bad bundle")
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(mod, "_git", bad_verify)
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "bundle not verified" in out["kept"][os.path.realpath(wt)] and wt.exists()
+
+
+# ---- Salvage, PR #992 review round 1 findings ------------------------------------
+
+def _salvage_refs(env):
+    return git(env.primary, "for-each-ref", "--format=%(refname)", "refs/kipi-salvage/")
+
+
+def test_same_basename_in_two_roots_gets_two_copies(salv):
+    # blocker 1: one name for both trees overwrote the first tree's only copies.
+    other = salv.tmp / "wt2"
+    other.mkdir()
+    salv.cfg["roots"].append(str(other / "*"))
+    a = _dirty(salv, "dirty")
+    b = other / "dirty"
+    git(salv.primary, "worktree", "add", "-q", "-b", "dirty2", str(b), "origin/main")
+    (b / "notes.md").write_text("second tree's work\n")
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert sorted(out["removed"]) == sorted([os.path.realpath(a), os.path.realpath(b)])
+    rows = [json.loads(x) for x in (salv.dest / mod.SALVAGE_LOG).read_text().splitlines()]
+    assert len({r["ref"] for r in rows}) == 2 and len({r["bundle"] for r in rows}) == 2
+    got = {git(salv.primary, "show", f"{r['ref']}:notes.md") for r in rows}
+    assert got == {"unsaved work", "second tree's work"}
+
+
+def test_an_existing_salvage_ref_is_never_overwritten(salv, monkeypatch):
+    wt = _dirty(salv, "dirty")
+    monkeypatch.setattr(mod.time, "strftime", lambda *a: "20261204T000000")
+    tag = mod.hashlib.sha1(os.path.realpath(wt).encode()).hexdigest()[:8]
+    ref = f"refs/kipi-salvage/dirty-{tag}-20261204T000000"
+    git(salv.primary, "update-ref", ref, git(salv.primary, "rev-parse", "origin/main"))
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "exists already" in out["kept"][os.path.realpath(wt)] and wt.exists()
+    assert git(salv.primary, "rev-parse", ref) == git(salv.primary, "rev-parse", "origin/main")
+
+
+def test_an_existing_bundle_file_is_never_overwritten(salv, monkeypatch):
+    wt = _dirty(salv, "dirty")
+    monkeypatch.setattr(mod.time, "strftime", lambda *a: "20261204T000000")
+    tag = mod.hashlib.sha1(os.path.realpath(wt).encode()).hexdigest()[:8]
+    old = salv.dest / f"primary__dirty-{tag}-20261204T000000.bundle"
+    old.write_text("an earlier copy")
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "exists already" in out["kept"][os.path.realpath(wt)]
+    assert old.read_text() == "an earlier copy"
+
+
+def test_nested_git_repo_keeps_the_tree(salv):
+    # blocker 2: a nested repo is saved as a gitlink that restores nothing.
+    wt = _dirty(salv, "dirty")
+    subprocess.run(["git", "init", "-q", str(wt / "inner")], check=True)
+    (wt / "inner" / "work.txt").write_text("inner work\n")
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "nested git repo" in out["kept"][os.path.realpath(wt)] and wt.exists()
+
+
+def test_failed_verify_leaves_no_orphan_bundle_or_ref(salv, monkeypatch):
+    # major 1: a failed verify used to leave both behind on every run.
+    wt = _dirty(salv, "dirty")
+    real = mod._git
+
+    def bad_verify(cwd, *args, **kw):
+        if args[:2] == ("bundle", "verify"):
+            return subprocess.CompletedProcess(args, 1, "", "error: bad bundle\n")
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(mod, "_git", bad_verify)
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "bad bundle" in out["kept"][os.path.realpath(wt)]
+    assert not list(salv.dest.glob("*.bundle")) and not _salvage_refs(salv)
+
+
+def test_bundle_over_the_cap_is_dropped_and_the_tree_kept(salv):
+    # major 2: changed files are small, but the unpushed history is not.
+    wt = salv.make("heavy")
+    (wt / "blob.bin").write_bytes(os.urandom(12_000_000))   # past ESTIMATE_SLACK x cap
+    git(wt, "add", "blob.bin")
+    git(wt, "commit", "-qm", "big")
+    salv.cfg["salvage_max_mb"] = 1
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "unpushed history is" in out["kept"][os.path.realpath(wt)] and wt.exists()
+    assert not list(salv.dest.glob("*.bundle")) and not _salvage_refs(salv)
+
+
+def test_an_exception_in_one_salvage_does_not_end_the_pass(salv, monkeypatch):
+    # major 3: it escaped, and the summary line and the disk alarm never ran.
+    wt = _dirty(salv, "dirty")
+
+    def boom(tree, cfg):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(mod, "salvage_and_remove", boom)
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert out["failed"] == [os.path.realpath(wt)] and "free_gb" in out
+
+
+def test_dry_run_does_not_promise_a_salvage_apply_would_refuse(salv):
+    # minor 1: the dry run said "removed" for a tree whose target was missing.
+    wt = _dirty(salv, "dirty")
+    salv.cfg["salvage_dir"] = str(salv.tmp / "gone")
+    out = mod.run(salv.cfg, apply=False, now=LATER)
+    assert out["removed"] == [] and "does not exist" in out["kept"][os.path.realpath(wt)]
+
+
+# ---- Salvage, PR #992 review round 2 findings ------------------------------------
+
+def _heavy(env):
+    wt = env.make("heavy")
+    (wt / "blob.bin").write_bytes(os.urandom(2_000_000))
+    git(wt, "add", "blob.bin")
+    git(wt, "commit", "-qm", "big")
+    env.cfg["salvage_max_mb"] = 1
+    return wt
+
+
+def test_without_an_estimate_the_written_bundle_is_still_capped(salv, monkeypatch):
+    # The post-write check is the backstop for a git with no --disk-usage.
+    wt = _heavy(salv)
+    real = mod._git
+
+    def no_estimate(cwd, *args, **kw):
+        if "--disk-usage" in args:
+            return subprocess.CompletedProcess(args, 129, "", "unknown option")
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(mod, "_git", no_estimate)
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "bundle over salvage_max_mb" in out["kept"][os.path.realpath(wt)] and wt.exists()
+    assert not list(salv.dest.glob("*.bundle")) and not _salvage_refs(salv)
+
+
+def test_a_bundle_timeout_leaves_no_orphan_bundle_or_ref(salv, monkeypatch):
+    # round 2 major: the timeout escaped before _drop ran.
+    wt = _dirty(salv, "dirty")
+    real = mod._git
+
+    def slow(cwd, *args, **kw):
+        if args[:2] == ("bundle", "create"):
+            real(cwd, *args, **kw)   # the file is on disk, as in a real timeout mid-verify
+            raise subprocess.TimeoutExpired(["git", *args], 600)
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(mod, "_git", slow)
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "timed out" in out["kept"][os.path.realpath(wt)] and wt.exists()
+    assert not list(salv.dest.glob("*.bundle")) and not _salvage_refs(salv)
+
+
+# ---- Salvage under launchd: probe and internal fallback (ASK-6433) ---------------
+# 2026-12-04 every bundle write to /Volumes/Storage blocked in open() for 600s
+# under launchd (TCC). A FIFO at the probe path blocks open() for write the same
+# way: a real hang, killed by the real timeout, no stubbed probe.
+
+@pytest.fixture
+def blocked(salv, monkeypatch):
+    os.mkfifo(salv.dest / mod.PROBE_NAME)
+    monkeypatch.setattr(mod, "PROBE_TIMEOUT_S", 1)
+    salv.fb = salv.tmp / "fallback"
+    salv.cfg.update({"salvage_fallback_dir": str(salv.fb), "salvage_fallback_max_mb": 1})
+    return salv
+
+
+def test_a_hung_storage_write_falls_back_inside_the_probe_timeout(blocked):
+    wt = _dirty(blocked, "dirty")
+    t0 = time.monotonic()
+    out = mod.run(blocked.cfg, apply=True, now=LATER)
+    assert time.monotonic() - t0 < 30 and out["removed"] == [os.path.realpath(wt)]
+    row = json.loads((blocked.fb / mod.SALVAGE_LOG).read_text())
+    assert row["target"] == "fallback" and row["bundle"].startswith(str(blocked.fb))
+    assert not list(blocked.dest.glob("*.bundle"))
+    assert not (blocked.dest / mod.SALVAGE_LOG).exists()
+
+
+def test_a_hung_storage_write_without_a_fallback_keeps_the_tree(blocked):
+    wt = _dirty(blocked, "dirty")
+    del blocked.cfg["salvage_fallback_dir"]
+    out = mod.run(blocked.cfg, apply=True, now=LATER)
+    assert "probe write timed out" in out["kept"][os.path.realpath(wt)] and wt.exists()
+
+
+def test_a_full_fallback_keeps_the_tree(blocked):
+    wt = _dirty(blocked, "dirty")
+    blocked.fb.mkdir()
+    (blocked.fb / "old.bundle").write_bytes(b"x" * 1_000_000)   # cap is 1 MB
+    out = mod.run(blocked.cfg, apply=True, now=LATER)
+    assert "is full" in out["kept"][os.path.realpath(wt)] and wt.exists()
+
+
+def test_a_bundle_that_would_overfill_the_fallback_is_dropped(blocked, monkeypatch):
+    # The post-write backstop, for a git that gives no --disk-usage estimate.
+    real = mod._git
+    monkeypatch.setattr(mod, "_git", lambda cwd, *a, **kw: (
+        subprocess.CompletedProcess(a, 129, "", "unknown option") if "--disk-usage" in a
+        else real(cwd, *a, **kw)))
+    wt = _dirty(blocked, "dirty")
+    blocked.fb.mkdir()
+    (blocked.fb / "old.bundle").write_bytes(b"x" * 999_900)   # under the cap by 100 bytes
+    out = mod.run(blocked.cfg, apply=True, now=LATER)
+    assert "would take fallback" in out["kept"][os.path.realpath(wt)] and wt.exists()
+    assert [p.name for p in blocked.fb.iterdir()] == ["old.bundle"] and not _salvage_refs(blocked)
+
+
+def test_an_estimate_timeout_leaves_no_orphan_ref(salv, monkeypatch):
+    # sp-77fbccb9: the estimate ran outside the try, so its timeout skipped _drop.
+    wt = _dirty(salv, "dirty")
+    real = mod._git
+
+    def slow(cwd, *args, **kw):
+        if "--disk-usage" in args:
+            raise subprocess.TimeoutExpired(["git", *args], 60)
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(mod, "_git", slow)
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert "timed out" in out["kept"][os.path.realpath(wt)] and wt.exists()
+    assert not _salvage_refs(salv)
+
+
+def test_an_estimate_over_the_cap_but_under_the_slack_still_salvages(salv, monkeypatch):
+    # PR #992 round 3 minor: --disk-usage overstated a packed bundle ~11x.
+    wt = _dirty(salv, "dirty")
+    real = mod._git
+
+    def loose(cwd, *args, **kw):
+        if "--disk-usage" in args:
+            return subprocess.CompletedProcess(args, 0, str(3 * 5_000_000), "")   # 3x cap
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(mod, "_git", loose)
+    out = mod.run(salv.cfg, apply=True, now=LATER)
+    assert out["removed"] == [os.path.realpath(wt)]
+
+
+def test_the_next_run_goes_back_to_storage_once_the_write_works(blocked):
+    # A TCC grant needs no config edit: every run probes again.
+    _dirty(blocked, "dirty")
+    mod.run(blocked.cfg, apply=True, now=LATER)
+    (blocked.dest / mod.PROBE_NAME).unlink()   # the grant: writes go through now
+    _dirty(blocked, "later")
+    mod.run(blocked.cfg, apply=True, now=LATER)
+    row = json.loads((blocked.dest / mod.SALVAGE_LOG).read_text())
+    assert row["target"] == "storage" and row["bundle"].startswith(str(blocked.dest))
+
+
+# ---- PR #997 review round 1 findings ---------------------------------------------
+
+def test_a_refused_storage_write_falls_back(salv, monkeypatch, capsys):
+    # The production form, measured under launchd 2026-12-04: EPERM at once, no hang.
+    salv.dest.chmod(0o500)
+    monkeypatch.setitem(salv.cfg, "salvage_fallback_dir", str(salv.tmp / "fallback"))
+    wt = _dirty(salv, "dirty")
+    try:
+        out = mod.run(salv.cfg, apply=True, now=LATER)
+    finally:
+        salv.dest.chmod(0o700)
+    assert out["removed"] == [os.path.realpath(wt)]
+    assert "NOT writable: probe write failed" in capsys.readouterr().out
+
+
+def test_the_fallback_estimate_gets_no_slack(blocked, monkeypatch):
+    # major: 10x slack let a 5 GB bundle land on the disk the job protects.
+    wt = _dirty(blocked, "dirty")
+    real = mod._git
+
+    def loose(cwd, *args, **kw):
+        if "--disk-usage" in args:
+            return subprocess.CompletedProcess(args, 0, "2000000", "")   # 2 MB, fallback cap 1
+        return real(cwd, *args, **kw)
+
+    monkeypatch.setattr(mod, "_git", loose)
+    out = mod.run(blocked.cfg, apply=True, now=LATER)
+    assert "this fallback allows" in out["kept"][os.path.realpath(wt)] and wt.exists()
+    assert not _salvage_refs(blocked)
+
+
+def test_an_unreadable_fallback_counts_as_full(blocked):
+    blocked.fb.mkdir()
+    blocked.fb.chmod(0o000)
+    wt = _dirty(blocked, "dirty")
+    try:
+        out = mod.run(blocked.cfg, apply=True, now=LATER)
+    finally:
+        blocked.fb.chmod(0o700)
+    assert "is full" in out["kept"][os.path.realpath(wt)] and wt.exists()
+
+
+def test_an_os_error_making_the_fallback_leaves_no_orphan_ref(blocked, monkeypatch):
+    wt = _dirty(blocked, "dirty")
+
+    def no_mkdir(*a, **kw):
+        raise PermissionError("read-only")
+
+    monkeypatch.setattr(mod.os, "makedirs", no_mkdir)
+    out = mod.run(blocked.cfg, apply=True, now=LATER)
+    assert "read-only" in out["kept"][os.path.realpath(wt)] and wt.exists()
+    assert not _salvage_refs(blocked)
+
+
+# ---- Run litter (ASK-7128) -------------------------------------------------------
+# SCAR, measured 2026-12-15 ~02:30Z: the reaper removed 1 tree and kept 40, 24 of
+# them as DIRTY, some from 2026-11-10. Nearly every one of those 24 held only files
+# a finished run wrote into the checkout -- a month stamp, a blocked-capability
+# marker, a scratch .pr-body file -- so a merged run left a tree that looked dirty
+# forever and the disk floor alert kept firing (ASK-7043, ASK-7045, ASK-7055).
+
+def _litter_cfg(env, *globs):
+    env.cfg["litter_paths"] = list(globs) or list(mod.DEFAULTS["litter_paths"])
+    return env.cfg
+
+
+def test_merged_tree_holding_only_the_sycophancy_stamp_is_removed(env):
+    """The DoR's check that can fail. Red before ASK-7128."""
+    wt = env.make("done", merged=True)
+    (wt / "q-system" / "memory").mkdir(parents=True)
+    (wt / "q-system" / "memory" / ".sycophancy-monthly-stamp").write_text("2026-12")
+    out = mod.run(_litter_cfg(env), apply=True, now=LATER)
+    assert out["removed"] == [os.path.realpath(wt)], out["kept"]
+    assert not wt.exists()
+    assert git(env.primary, "branch", "--list", "done")   # no commit was lost
+
+
+def test_a_changed_py_file_still_keeps_a_merged_tree(env):
+    """The other half: litter never widens into real work."""
+    wt = env.make("done", merged=True)
+    (wt / "tool.py").write_text("print(1)\n")
+    out = mod.run(_litter_cfg(env), apply=True, now=LATER)
+    assert out["removed"] == []
+    assert out["kept"][os.path.realpath(wt)] == mod.DIRTY
+    assert wt.exists()
+
+
+def test_litter_beside_real_work_keeps_the_tree(env):
+    wt = env.make("done", merged=True)
+    (wt / ".sana-blocked-capability").write_text("no gh")
+    (wt / "tool.py").write_text("print(1)\n")
+    out = mod.run(_litter_cfg(env), apply=True, now=LATER)
+    assert out["kept"][os.path.realpath(wt)] == mod.DIRTY and wt.exists()
+
+
+def test_litter_in_a_modified_tracked_file_is_removed_too(env):
+    """A tracked litter path reads as ` M`, not `??`; both are run litter."""
+    wt = env.make("done", merged=True)
+    stamp = wt / "stamp.txt"
+    stamp.write_text("first\n")
+    git(wt, "add", "stamp.txt")
+    git(wt, "commit", "-qm", "stamp")
+    git(wt, "push", "-q", "origin", "HEAD:main")
+    stamp.write_text("second\n")
+    out = mod.run(_litter_cfg(env, "stamp.txt"), apply=True, now=LATER)
+    assert out["removed"] == [os.path.realpath(wt)], out["kept"]
+
+
+def test_a_merged_tree_holding_only_a_round_cap_rca_is_kept(env):
+    """PR #1220 finding 1. An RCA is the record of why three rounds failed, and
+    .gitignore 39-46 un-ignores q-system/output/rca/*.md for exactly that reason.
+    Round 1 of this PR listed it as litter, so a merged RCA-only tree was removed
+    with --force AND skipped the salvage branch, destroying the postmortem. It must
+    read DIRTY: that keeps the tree, and salvage_verdict/_snapshot (`git add -A`)
+    put the file in the bundle if the tree is later salvaged. Either way it lives."""
+    wt = env.make("done", merged=True)
+    rca = wt / "q-system" / "output" / "rca" / "rca-ask-401-round-cap-2026-11-10.md"
+    rca.parent.mkdir(parents=True)
+    rca.write_text("# why three rounds failed\n")
+    out = mod.run(_litter_cfg(env), apply=True, now=LATER)
+    assert out["removed"] == [], out["removed"]
+    assert out["kept"][os.path.realpath(wt)] == mod.DIRTY
+    assert rca.read_text() == "# why three rounds failed\n"
+
+
+def test_an_unmerged_litter_only_tree_is_still_kept(env):
+    """Litter clears the dirty gate; it never decides merged-ness (DoR outcome 3)."""
+    wt = env.make("wip")
+    (wt / ".sana-needs-scope").write_text("unbounded")
+    out = mod.run(_litter_cfg(env), apply=True, now=LATER)
+    assert out["kept"][os.path.realpath(wt)] == mod.NO_PR and wt.exists()
+
+
+def test_no_litter_config_keeps_every_dirty_tree_as_before(env):
+    wt = env.make("done", merged=True)
+    (wt / ".sana-needs-scope").write_text("unbounded")
+    env.cfg["litter_paths"] = []
+    out = mod.run(env.cfg, apply=True, now=LATER)
+    assert out["kept"][os.path.realpath(wt)] == mod.DIRTY and wt.exists()
+
+
+def test_a_quoted_unreadable_status_path_is_never_read_as_litter(env):
+    """core.quotePath wraps a non-ASCII name in quotes; fail closed, keep the tree."""
+    assert mod._status_paths(' M "q-system/memory/\\303\\251.txt"\n') is None
+    assert mod._status_paths(" M a.txt\nR  old.py -> new.py\n") == ["a.txt", "new.py"]
+
+
+def test_the_shipped_config_litter_list_covers_the_measured_paths(env):
+    """Pins the 2026-12-15 census: each measured path is litter, each real one is not."""
+    pats = mod.DEFAULTS["litter_paths"]
+    for p in ("q-system/memory/.sycophancy-monthly-stamp", ".active-case",
+              "q-investigate/memory/investigation-state.md",
+              ".sana-blocked-capability", ".sana-blocked-capability.probe",
+              ".sana-needs-scope", ".codex-blocked-capability",
+              ".pr-body-ask-7128.md", ".fetch-issue.py"):
+        assert mod._all_litter([p], {"litter_paths": pats}), p
+    for p in ("chief/launchd.py", "pyproject.toml", "tests/test_triage_rails_mutation.py",
+              "q-system/output/rca/rca-conclusions-before-evidence-2026-07-28.md",
+              # PR #1220 finding 1: EVERY RCA is a record, round-cap ones included.
+              "q-system/output/rca/rca-ask-401-round-cap-2026-11-10.md",
+              "q-system/.q-system/scripts/worktree-reaper.py"):
+        assert not mod._all_litter([p], {"litter_paths": pats}), p
