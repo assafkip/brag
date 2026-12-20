@@ -132,7 +132,8 @@ OPEN_TYPES = ("backlog", "unstarted", "started", "triage")
 REGISTRY_REL = "hold-label-consumers.json"
 # The labels ready() refuses, in ready()'s own order. parked is absent: since #663
 # (ASK-4031) ready() sorts an expired park last instead of refusing it.
-READY_LABEL_ORDER = ("owner:assaf", "owner:sana", "needs-scope", "blocked:capability", "step0:already-built")
+READY_LABEL_ORDER = ("owner:assaf", "owner:sana", "needs-scope", "blocked:capability", "step0:already-built",
+                     "needs-live-check")
 
 # Job state lives outside every checkout (separate-worktrees.md).
 EVIDENCE_PATH = pathlib.Path.home() / ".local" / "state" / "kipi" / "stall-sweep" / "last-run.json"
@@ -1165,14 +1166,42 @@ def load_json(path: pathlib.Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def dispatch_checkout(slug: str, path: str) -> str:
+    """The checkout kipi-dispatch.sh actually enters for this repo, when that is
+    not its registry path.
+
+    THE HOME REPO IS THE ONE THAT MOVES. kipi-dispatch-pinned.sh runs the skeleton
+    from $HOME/.local/state/kipi/dispatch/<repo> so a human parked on a branch
+    cannot stall the loop; every other repo is entered at its registry path. A
+    registry-only .kipi-no-dispatch check therefore misses the pacer pause on the
+    home repo: stall-sweep read the shared checkout, found no switch, and called
+    its PRs stuck while the dispatcher was off by decision (ASK-7374).
+
+    Only an existing pinned checkout counts. A missing one is not evidence of a
+    pause, and the registry path remains the answer.
+    """
+    pinned = pathlib.Path.home() / ".local" / "state" / "kipi" / "dispatch" / slug.split("/")[-1]
+    return str(pinned) if (pinned / ".git").exists() else path
+
+
 def outside_repos(slugs: list, paths: dict, incomplete: list) -> tuple:
     """({slug: open PRs} for owner repos no registry row names, {slug: why excluded}).
 
     Excluded, and only these (ASK-6798): a registry repo behind its no-dispatch kill
     switch (pr-owner.py honours the same file), and a repo the founder's archive hook
-    denies. A failed read is listed as incomplete, never read as an empty repo."""
-    excluded = {s: f"registry repo marked no-dispatch ({NO_DISPATCH_FILE})"
-                for s in slugs if (pathlib.Path(paths.get(s, "/nonexistent")) / NO_DISPATCH_FILE).exists()}
+    denies. A failed read is listed as incomplete, never read as an empty repo.
+
+    THE SWITCH IS READ WHERE THE DISPATCHER READS IT (ASK-7374). For the home repo
+    that is the pinned checkout, not the registry's shared one; checking only the
+    latter left a pacer-paused repo's PRs looking stuck and sent a false line."""
+    excluded = {}
+    for s in slugs:
+        registered = paths.get(s, "/nonexistent")
+        pinned = dispatch_checkout(s, registered)
+        if (pathlib.Path(registered) / NO_DISPATCH_FILE).exists():
+            excluded[s] = f"registry repo marked no-dispatch ({NO_DISPATCH_FILE})"
+        elif pinned != registered and (pathlib.Path(pinned) / NO_DISPATCH_FILE).exists():
+            excluded[s] = f"dispatch checkout marked no-dispatch ({NO_DISPATCH_FILE}: {pinned})"
     extra = {}
     try:
         others = owner_repos({s.split("/")[0] for s in slugs}, set(slugs))

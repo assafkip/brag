@@ -126,7 +126,9 @@ REVIEWER_CMD="${KIPI_PR_REVIEWER:-bash $SCRIPT_DIR/pr-review-agent.sh}"
 # parking. Injectable for the same reason REVIEWER_CMD is: otherwise every test
 # case of "what if the second runner is also refused" bills a real model run, so
 # the branch stays untested, which is how the single-runner assumption shipped.
-CODEX_CMD="${KIPI_CODEX_RUNNER:-codex exec --skip-git-repo-check -s workspace-write}"
+# Through fleet-run.sh (RULE-2026-12-19-ROUTE, ASK-7393): a build site launches no
+# model binary itself, so the coverage test can hold every path. Same codex argv.
+CODEX_CMD="${KIPI_CODEX_RUNNER:-bash $SCRIPT_DIR/fleet-run.sh codex-exec -- --skip-git-repo-check -s workspace-write}"
 # How long one Codex outage announcement stands (PR #421 rounds 8 and 9). Nothing
 # but a capability refusal ever reaches Codex, so nothing else would end it: past
 # this the claim may be taken over (one page a day at most) and an issue held
@@ -199,7 +201,18 @@ fi
 # The stand-in's model is the routing table's second-runner row (ASK-4013). If the
 # read fails the string carries no --model and the run inherits ANTHROPIC_MODEL.
 SECOND_RUNNER_MODEL="$(python3 "$SCRIPT_DIR/model_route.py" pick --job second-runner 2>/dev/null)"
-SECOND_RUNNER_FALLBACK="${KIPI_SECOND_RUNNER_FALLBACK-$FLEET_CLAUDE -p${SECOND_RUNNER_MODEL:+ --model $SECOND_RUNNER_MODEL}}"
+# A bedrock: route (RULE-2026-12-19-ROUTE, ASK-7393) stands in through fleet-run.sh:
+# Ergo builds, never Opus. The call below appends `--settings <json>` after the
+# prompt; the door reads only the prompt, so that Claude-only flag is dropped there.
+# The Claude shape remains for a table with no route (an instance not yet updated).
+if [ "${SECOND_RUNNER_MODEL#bedrock:}" != "$SECOND_RUNNER_MODEL" ]; then
+  _sr_default="bash $SCRIPT_DIR/fleet-run.sh build --model $SECOND_RUNNER_MODEL --dir . --"
+  SECOND_RUNNER_STANDIN="Ergo on Bedrock"
+else
+  _sr_default="$FLEET_CLAUDE -p${SECOND_RUNNER_MODEL:+ --model $SECOND_RUNNER_MODEL}"
+  SECOND_RUNNER_STANDIN="Opus"
+fi
+SECOND_RUNNER_FALLBACK="${KIPI_SECOND_RUNNER_FALLBACK-$_sr_default}"
 # And the main outage claim (PR #421 round 12). Since round 5 it is released only
 # by a run that hears the runner answer, and a queue that stays empty after an
 # outage never reaches the runner: the claim outlived its outage and the next
@@ -607,11 +620,21 @@ run_bounded() {  # run_bounded <seconds> <cmd...>
 # consumes it the deleted tracked file reads dirty, so position_tree_on_pr_head
 # refuses every later round. Every runner-to-worker file is excluded by pathspec.
 # The commit hooks run (no --no-verify): a gate that refuses it is said, not dodged.
-RUNNER_SENTINEL_EXCLUDES=(':(exclude).sana-needs-scope*' ':(exclude).sana-blocked-capability*' ':(exclude).codex-blocked-capability*' ':(exclude).linear-claims.json*')
+RUNNER_SENTINEL_EXCLUDES=(':(exclude).sana-needs-scope*' ':(exclude).sana-blocked-capability*' ':(exclude).sana-already-done*' ':(exclude).codex-blocked-capability*' ':(exclude).linear-claims.json*')
 commit_runner_edits() {
   local tree="$1" issue="$2" subject="$3"
   [ -n "$(git -C "$tree" status --porcelain -- . "${RUNNER_SENTINEL_EXCLUDES[@]}" 2>/dev/null)" ] || return 1
-  git -C "$tree" add -A -- . "${RUNNER_SENTINEL_EXCLUDES[@]}" >>"$LOG" 2>&1 || { say "WARN: $issue: git add failed in $tree; edits left uncommitted"; return 1; }
+  # Stage everything, then unstage the sentinels (ASK-7425). An exclude pathspec
+  # that names a gitignored file (.linear-claims.json) makes `git add` exit 1, so
+  # on ASK-7417 Ergo's tested edits were left uncommitted. A plain add never
+  # stages an ignored file, and the reset takes back any unignored sentinel.
+  # --sparse (ASK-7414, PR #1280): a sparse tree holding a file outside the cone
+  # also makes a bare add exit 1; the real index keeps its skip-worktree bits.
+  git -C "$tree" add -A --sparse -- . >>"$LOG" 2>&1 || { say "WARN: $issue: git add failed in $tree; edits left uncommitted"; return 1; }
+  local staged_sentinels
+  staged_sentinels="$(git -C "$tree" diff --cached --name-only -- "${RUNNER_SENTINEL_EXCLUDES[@]/#:(exclude)/}" 2>/dev/null)"
+  [ -z "$staged_sentinels" ] || printf '%s\n' "$staged_sentinels" | while IFS= read -r f; do git -C "$tree" reset -q -- "$f" >>"$LOG" 2>&1; done
+  [ -n "$(git -C "$tree" diff --cached --name-only 2>/dev/null)" ] || return 1
   if git -C "$tree" commit -q -m "$subject ($issue)" >>"$LOG" 2>&1; then
     say "$issue: the worker committed the runner's edits: $subject"
     return 0
@@ -647,6 +670,10 @@ edits_in_last_10m() {
 # cannot commit (read-only .git, see commit_runner_edits) and its Linear connector
 # needed reauth on 2026-11-27, so the issue's DoR and comments travel in the
 # prompt and the prompt says not to call Linear or git commit.
+door_build_note() {  # appended to the prompt of a fleet-run.sh build (ASK-7393)
+  printf '\n\n%s\n' "RUNNER NOTE (the worker, not the ticket): you are the build runner. Edit files and run tests only. Do NOT git commit, git push, open a PR or merge: the worker commits your edits and opens the PR after you exit, and the OpenCode safety bridge refuses push, merge and writes under the dot-claude directory. If a step needs one of those, say which in your last message."
+}
+
 codex_runner_note() {
   local brief
   brief="$(python3 "$SYNC" comments "$1" --with-description 2>/dev/null | head -c 16000)"
@@ -1135,6 +1162,12 @@ def ready(i):
     # step0:already-built is the step-0 stop (ticket_step0.py, ASK-5802): a
     # label, never a cancel, so removing it is the whole undo.
     if "step0:already-built" in labels: return False
+    # needs-live-check (ASK-7455): the code merged and Linear closed it, but the
+    # live check in its acceptance has no PASS receipt, so chief livegate moved it
+    # back from Done. Rebuilding merged code cannot produce a live receipt; the
+    # label comes off when the receipt lands. Without this the reopen would hand
+    # 29 merged tickets back to this worker as new builds.
+    if "needs-live-check" in labels: return False
     if is_fleet_alert(i):            return False   # ASK-839, see ALERT_MARKER
     if not in_this_repo(i):          return False
     d = i.get("description") or ""
@@ -1157,6 +1190,7 @@ def ready_ignoring_project(i):
     return ("owner:assaf" not in labels and "owner:sana" in labels
             and "needs-scope" not in labels and "blocked:capability" not in labels
             and "step0:already-built" not in labels
+            and "needs-live-check" not in labels
             and not is_fleet_alert(i)
             and "Definition of Ready" in (i.get("description") or "")
             and (i["state"]["type"] in QUEUE_STATES
@@ -1310,6 +1344,35 @@ step0_held = held_with("step0:already-built")
 # sort last rather than wait for E2 (ASK-4031, PR #663 round 1).
 
 pool = [i for i in issues if ready(i)]
+# A CRITICAL TICKET GOES FIRST, AHEAD OF EVERY TIER (ASK-7452). Founder, 2026-12-19:
+# critical tickets stay out of the fleet, "and if they are in the fleet, that they
+# must go first." ASK-7444 sat on kipi-system's critical list 5.5 hours, Todo with no
+# run, behind 25 ready tickets, because this key never read the list. The list is the
+# focus gate's flat one, asked through fleet_door.critical_ticket, never copied here.
+# It only REORDERS the pool: a held, capped or set-aside critical ticket is skipped by
+# the same rules as any other. A FIXTURE BOARD NEVER READS THE LIVE GATE: with a
+# KIPI_LINEAR_API_URL set (a loopback fixture) and no KIPI_FOCUS_GATE, no gate is
+# read, the way slack-notify.sh refuses a loopback run, so a suite whose fixture ids
+# happen to sit on the live list keeps its order (PR #874's live-gate scar).
+# ABOVE THE PRIORITY_RANK..pool.sort SPAN ON PURPOSE: test_cap_ladder.py execs that
+# span in a bare namespace and hands is_critical in itself (PR #1296 CI).
+# Loaded by path, like linear-sync.py above: `python3 -` puts the CWD on sys.path,
+# not this directory, so a plain import only worked when run from scripts/.
+_fd_spec = importlib.util.spec_from_file_location("fleet_door", here / "fleet_door.py")
+_fleet_door = importlib.util.module_from_spec(_fd_spec); _fd_spec.loader.exec_module(_fleet_door)
+FOCUS_GATE = os.environ.get("KIPI_FOCUS_GATE") or (
+    "" if os.environ.get("KIPI_LINEAR_API_URL")
+    else os.path.expanduser("~/.config/kipi/focus-gate/focus.json"))
+_CRITICAL = {}
+
+
+def is_critical(i):
+    ident = i["identifier"]
+    if ident not in _CRITICAL:
+        _CRITICAL[ident] = bool(_fleet_door.critical_ticket(ident, FOCUS_GATE))
+    return _CRITICAL[ident]
+
+
 # PRIORITY, THEN OLDEST FIRST (ASK-248, NEW-6). The query has no orderBy, and
 # Linear answers newest created first (measured 2026-11-08), so the pool was a
 # stack: 39 tickets under a week old were worked ahead of 119 over 60 days old,
@@ -1394,7 +1457,7 @@ def pick_tier(i):
 
 
 def pick_order_key(i):
-    return (pick_tier(i), PRIORITY_RANK.get(i.get("priority"), 4),
+    return (0 if is_critical(i) else 1, pick_tier(i), PRIORITY_RANK.get(i.get("priority"), 4),
             -int(CAP_BLOCKERS.get(i["identifier"], 0) or 0),
             i.get("createdAt") or "9999", i["identifier"])
 
@@ -2623,7 +2686,7 @@ position_tree_on_pr_head() {
   # normally consumed in the same run that writes it, but a run killed between the
   # write and the read would otherwise leave a file that makes this tree
   # permanently unrepositionable -- a refusal that wedges the issue it refused.
-  dirty="$(git -C "$tree" status --porcelain 2>/dev/null | grep -v -e '\.linear-claims\.json$' -e '\.sana-needs-scope$')"
+  dirty="$(git -C "$tree" status --porcelain 2>/dev/null | grep -v -e '\.linear-claims\.json$' -e '\.sana-needs-scope$' -e '\.sana-already-done$')"
   if [ -n "$dirty" ]; then
     POSITION_REFUSAL="the tree has uncommitted changes"
     return 1
@@ -2663,6 +2726,35 @@ requeue_issue() {  # requeue_issue <issue> <exit> <why>
   else
     say "WARN: $1 did not go back to Backlog after exit '$2' (rc=$rc): $(printf '%s\n' "$out" | tail -1)"
   fi
+}
+
+# THE VERIFIED NO-OP EXIT (ASK-7448). Returns 0 only when the issue is now Done
+# with the evidence on it; 1 sends the caller down the ordinary no-PR bump.
+# THE DIFF WINS: commits past the default branch or uncommitted edits mean the
+# run changed something, and "already done" is no longer the whole truth. The
+# claim is ignored and said, never acted on (ASK-7377 run 5 is why a diff and
+# a done claim cannot both be trusted).
+# linear-sync.py done is the one writer: evidence comment first, then the move.
+already_done_exit() {  # already_done_exit <issue> <tree> <evidence>
+  local issue="$1" tree="$2" why="$3" ahead dirty ef out rc=0
+  [ "$APPLY" = "1" ] || return 1
+  ahead="$(git -C "$tree" rev-list --count "origin/$DEFAULT_BRANCH..HEAD" 2>/dev/null || echo 0)"
+  dirty="$(git -C "$tree" status --porcelain 2>/dev/null | grep -v -e '\.linear-claims\.json$' -e '\.sana-needs-scope$' -e '\.sana-already-done$')"
+  if [ "${ahead:-0}" != "0" ] || [ -n "$dirty" ]; then
+    say "$issue: .sana-already-done ignored, the run left a diff (${ahead:-0} commit(s) ahead, $(printf '%s' "$dirty" | grep -c .) uncommitted path(s)); the diff wins"
+    return 1
+  fi
+  ef="$(mktemp "$STATE_DIR/already-done.XXXXXX")" || return 1
+  printf '%s' "$why" > "$ef"
+  out="$(python3 "$SYNC" done "$issue" --evidence-file "$ef" --agent "$AGENT" 2>&1 </dev/null)" || rc=$?
+  rm -f "$ef"
+  if [ "$rc" != "0" ]; then
+    say "WARN: $issue verified already done, but it did not reach Done (rc=$rc): $(printf '%s\n' "$out" | tail -1). Counted as a normal no-PR run."
+    return 1
+  fi
+  python3 "$LEDGER" "$ATTEMPTS" claim-flag "$issue" already_done_no_pr >/dev/null 2>&1 </dev/null || true
+  say "$issue: verified already done, no diff and no PR: ${out:-moved to Done}. No attempt charged."
+  return 0
 }
 
 DONE=0
@@ -3211,6 +3303,8 @@ printf '%s' "$PICKED" | python3 -c 'import json,sys;[print(i["id"], i.get("state
 while IFS= read -r ISSUE; do
   flush_run_tokens ""
   PICK_STATE=""; PICK_WHY=""
+  # Reset per issue: a done claim from the previous issue must never close this one.
+  ALREADY_DONE_WHY=""
   case "$ISSUE" in
     *" "*) PICK_REST="${ISSUE#* }"; ISSUE="${ISSUE%% *}"
            PICK_STATE="${PICK_REST%% *}"
@@ -3928,7 +4022,8 @@ that will outlast the time left. Time spent waiting on background work after you
    ends there and the PR never exists, so the review never runs and the work is stranded (observed
    on ASK-184). If a check is still running, open the PR FIRST and post the result as a comment.
 7. If you cannot finish, REFUSE IN A FILE, not only in prose. TWO different files, and
-   picking the right one decides who acts next, so do not guess:
+   picking the right one decides who acts next, so do not guess (and a third, c, when
+   there is nothing to do because it is already done):
 
    a) THE SPEC IS WRONG (unbounded, contradictory, names files that do not exist,
       no achievable outcome). The environment is fine; the issue is not workable as written:
@@ -3953,6 +4048,14 @@ that will outlast the time left. Time spent waiting on background work after you
       a probe run outside the harness would pass and un-park an issue still blocked.
       A wrong probe is worse than no probe: it un-parks the issue, spends a dispatch,
       and blocks again.
+
+   c) THE OUTCOME ALREADY HOLDS. Recon proved what the issue asks for is already true,
+      so there is nothing to change. Write the evidence (the commands you ran and
+      their real output) and STOP. No commit, no PR, and never invent a diff (a doc,
+      an RCA) only so a PR can exist:
+        printf '%s' \"<commands run and their real output>\" > $TREE/.sana-already-done
+      The worker posts it on the issue and moves the issue to Done; this is not a
+      failed attempt. If you also leave a diff, the diff wins and the file is ignored.
 
    Choosing (a) when it is really (b) is the costly mistake: it throws away a good
    spec and hides the real constraint. Ask yourself: would a perfectly written DoR
@@ -3999,7 +4102,7 @@ Anything real you find and are not fixing: capture it, never just mention it:
   # `.codex-blocked-capability` already had exactly this clear immediately
   # before the Codex dispatch. This is the same move at the Sana dispatch, so
   # both runners establish the freshness their own readers assume.
-  rm -f "$TREE/.sana-needs-scope" "$TREE/.sana-blocked-capability"
+  rm -f "$TREE/.sana-needs-scope" "$TREE/.sana-blocked-capability" "$TREE/.sana-already-done"
   # A PRIVATE CAPTURE, not a byte slice of the shared log (Codex round 3, major).
   # The classifier has to read exactly THIS dispatch's output: a fixed tail of
   # $LOG would let a PREVIOUS dispatch's limit line halt a healthy run, and an
@@ -4027,7 +4130,21 @@ Anything real you find and are not fixing: capture it, never just mention it:
   # workspace-write sandbox, the shape the second-runner path already uses.
   primary_run() {
     RUN_SID=""; RUN_TOKENS_ISSUE="$ISSUE"; RUN_TOKENS_REPO="$TARGET_SLUG"; RUN_TOKENS_SID=""
-    if [ "$(ladder_runner_for "$ISSUE")" = "codex" ]; then
+    if [ "$(ladder_runner_for "$ISSUE")" != "codex" ] && [ "${WORK_MODEL#bedrock:}" != "$WORK_MODEL" ]; then
+      # THE BUILD SEAT IS ERGO ON BEDROCK (RULE-2026-12-19-ROUTE, ASK-7393). Through
+      # fleet-run.sh, never `claude -p`. Shaped like the Codex arm below: the runner
+      # only edits, the worker commits, and the push/PR block further down opens the
+      # PR. The OpenCode safety bridge (ASK-7392) refuses git push, merge and .claude/
+      # writes inside the run, so this order is the only one that works. Bedrock down
+      # prints `bedrock is unreachable` (exit 75), which is_environmental reads as a
+      # hold below: no attempt charged, no silent Opus build.
+      say "$ISSUE: building on $WORK_MODEL through fleet-run.sh"
+      run_bounded "$TIMEOUT_SECONDS" bash -c "set -o pipefail; cd '$TREE' && KIPI_AGENT='$AGENT' KIPI_DISPATCHED_ISSUE='$ISSUE' bash '$SCRIPT_DIR/fleet-run.sh' build --model \"\$2\" --dir '$TREE' -- \"\$1\" </dev/null 2>&1 | tee -a '$LOG' > '$RUN_OUT_FILE'" _ "$PROMPT$(door_build_note)" "$WORK_MODEL"
+      local brc=$?
+      [ "${RUN_TIMED_OUT:-0}" = "1" ] || [ "$brc" = "75" ] \
+        || commit_runner_edits "$TREE" "$ISSUE" "Ergo build edits, committed by the worker" || true
+      return $brc
+    elif [ "$(ladder_runner_for "$ISSUE")" = "codex" ]; then
       say "$ISSUE: cap-ladder rung 2 asked for a different runner, so Codex ($CODEX_CMD) works this attempt"
       run_bounded "$TIMEOUT_SECONDS" bash -c "set -o pipefail; cd '$TREE' && $CODEX_CMD \"\$1\" </dev/null 2>&1 | tee -a '$LOG' > '$RUN_OUT_FILE'" _ "$PROMPT$(codex_runner_note "$ISSUE")"
       local crc_primary=$?
@@ -4199,6 +4316,30 @@ Anything real you find and are not fixing: capture it, never just mention it:
   # iterations -- a value that survived would make the issue AFTER a refusal
   # inherit its exemptions.
   SENTINEL=""; REFUSE_LABEL=""; REFUSE_KIND=""; REFUSED=""
+  # THE THIRD OUTCOME FILE: .sana-already-done (ASK-7448). Recon proved the
+  # outcome already holds. Without it, ASK-7377 ran 5 times on 2026-12-19, each
+  # "verified, no diff" run was a failed attempt, and run 5 invented an RCA doc
+  # (PR #1292) so a PR could exist. Read and CONSUMED here, for the reasons the
+  # refusal sentinels below are consumed (stale file next run, dirty reused tree).
+  # It is only a claim at this point: the no-PR branch at step 5 acts on it, and
+  # only when the run left no diff. A refusal file beats it: a run that says both
+  # "blocked" and "done" is not done.
+  ALREADY_DONE_WHY=""
+  if [ -f "$TREE/.sana-already-done" ]; then
+    # Whitespace-only counts as empty. NO PLACEHOLDER: a claim with no evidence is
+    # not a verification, so it is consumed, said, and the run takes the ordinary
+    # no-PR path (PR #1293 review r1: a placeholder string closed an issue on nothing).
+    ALREADY_DONE_WHY="$(head -c 6000 "$TREE/.sana-already-done" 2>/dev/null)"
+    rm -f "$TREE/.sana-already-done"
+    if [ -z "$(printf '%s' "$ALREADY_DONE_WHY" | tr -d '[:space:]')" ]; then
+      say "$ISSUE: .sana-already-done ignored, it holds no evidence; counted as a normal no-PR run"
+      ALREADY_DONE_WHY=""
+    fi
+    if [ -f "$TREE/.sana-blocked-capability" ] || [ -f "$TREE/.sana-needs-scope" ]; then
+      say "$ISSUE: .sana-already-done ignored, the run also wrote a refusal file and the refusal wins"
+      ALREADY_DONE_WHY=""
+    fi
+  fi
   if [ -f "$TREE/.sana-blocked-capability" ]; then
     SENTINEL="$TREE/.sana-blocked-capability"; REFUSE_LABEL="blocked:capability"; REFUSE_KIND="capability"
   elif [ -f "$TREE/.sana-needs-scope" ]; then
@@ -4348,8 +4489,8 @@ its job -- if the guard is the blocker, that is exactly what step 5 is for."
       if [ -n "$SECOND_RUNNER_FALLBACK" ] && CODEX_DOWN_WHY="$(codex_env_reason "$CODEX_OUT" "$crc")"; then
         CODEX_DOWN_MARK="$(codex_env_marker "$CODEX_OUT" "$crc")"
         CODEX_STOOD_IN=1
-        SECOND_RUNNER="Opus, standing in for Codex (unavailable)"
-        say "$ISSUE Codex is unavailable (${CODEX_DOWN_WHY:-a machine refusal}); the second runner falls back to Opus (DEGRADED: the same lab as Sana)"
+        SECOND_RUNNER="$SECOND_RUNNER_STANDIN, standing in for Codex (unavailable)"
+        say "$ISSUE Codex is unavailable (${CODEX_DOWN_WHY:-a machine refusal}); the second runner falls back to $SECOND_RUNNER_STANDIN"
         : > "$RUN_OUT_FILE" 2>/dev/null || true
         # The stand-in is a second agent session in the same tree, so it gets
         # the same guard set as Sana's run, read again for this moment (ASK-3529).
@@ -4361,7 +4502,7 @@ its job -- if the guard is the blocker, that is exactly what step 5 is for."
         CODEX_OUT="$(cat "$RUN_OUT_FILE" 2>/dev/null)"
         # Same prompt, so the stand-in was also told to leave its edits to the worker.
         if [ "$(tree_fingerprint "$TREE")" != "$PRE_SECOND_RUNNER_TREE" ]; then
-          commit_runner_edits "$TREE" "$ISSUE" "Opus stand-in (second runner) edits, committed by the worker" || true
+          commit_runner_edits "$TREE" "$ISSUE" "$SECOND_RUNNER_STANDIN stand-in (second runner) edits, committed by the worker" || true
         fi
       fi
       CODEX_ENV=""
@@ -4722,6 +4863,12 @@ Review runs next. Do not merge without it." >/dev/null 2>&1) || true
     fi
   fi
   flush_run_tokens "$PR_NUM"
+  # A PR IS A DIFF, so a done claim beside it is ignored (ASK-7448): the PR goes
+  # through review like any other, and the issue is not moved to Done.
+  if [ -n "$PR_NUM" ] && [ -n "$ALREADY_DONE_WHY" ]; then
+    say "$ISSUE: .sana-already-done ignored, the run has PR #$PR_NUM; the diff wins"
+    ALREADY_DONE_WHY=""
+  fi
 
   if [ -n "$PR_NUM" ]; then
     # ARM AUTO-MERGE, on BOTH paths that resolve $PR_NUM above: the PR the agent
@@ -4934,6 +5081,13 @@ json.dump(d,open('$ATTEMPTS','w'),indent=2); print(e['rounds'])" 2>/dev/null || 
       # The sentinel files cannot carry it: they are deleted before this line.
       # The ledger can -- both scripts already share it, through one locked writer.
       python3 "$LEDGER" "$ATTEMPTS" claim-flag "$ISSUE" refused_no_pr >/dev/null 2>&1 || true
+    elif [ -n "$ALREADY_DONE_WHY" ] && already_done_exit "$ISSUE" "$TREE" "$ALREADY_DONE_WHY"; then
+      # A VERIFIED NO-OP IS A CORRECT ANSWER, NOT A FAILED ATTEMPT (ASK-7448).
+      # already_done_exit posted the evidence, moved the issue to Done and set
+      # already_done_no_pr, which converge reads so it charges no attempt either.
+      # When it returns 1 (a diff exists, or Linear refused) this falls through to
+      # the bump below: the old behaviour, which retries rather than closes.
+      :
     elif [ -n "$RUN_WIP" ]; then
       # The timeout was charged once at step 4; a second charge here for "no PR"
       # would spend two of three attempts on one killed run.

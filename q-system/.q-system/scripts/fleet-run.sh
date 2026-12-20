@@ -1,0 +1,278 @@
+#!/usr/bin/env bash
+# fleet-run.sh -- the one door for every NON-Claude model a fleet build or review
+# launches (RULE-2026-12-19-ROUTE, ASK-7393). fleet-claude.sh stays the door for
+# Claude; this is its sibling for Bedrock (Ergo, Kimi) and the two Codex logins.
+#
+#   fleet-run.sh build  --model bedrock:<id> --dir <tree> -- <prompt>
+#   fleet-run.sh review --model bedrock:<id> --prompt-file <f> [--context-dir <d>]
+#   fleet-run.sh review --model codex:<primary|secondary> --root <dir> --codex-model <m> -- <prompt>
+#   fleet-run.sh codex-exec -- <codex exec args...>          (the worker's Codex runner)
+#
+# WHY ONE DOOR: the coverage test (tests/test_ticket_route.py) refuses a build or
+# review site that launches opencode, codex exec or Bedrock itself. Profile, region
+# and login dirs then live in model-routing.json and nowhere else.
+#
+# A BUILD ONLY EDITS. Every `opencode run` here loads the claude-safety-bridge
+# OpenCode plugin (ASK-7392), which refuses destructive git, `gh pr merge`,
+# credential paths and writes under .claude/. So commit, push and PR are the
+# worker's, after this returns (commit_runner_edits, then its push/PR block).
+#
+# EXIT CONTRACT, read by the callers:
+#   0   the model ran (its own text on stdout; the caller judges it)
+#   75  Bedrock unreachable. stdout is EXACTLY the line `bedrock is unreachable`,
+#       which env-failure-lib.sh's ENV_MARKERS reads as the machine refusing, so
+#       the worker HOLDS the ticket instead of charging it an attempt. Never a
+#       silent fall back to Opus: the founder's goal is fewer Claude tokens, and a
+#       loud hold is visible where a quiet Opus build is not (plan, Patterns).
+#   76  the Codex login is not provisioned on this machine (no auth.json in its
+#       home). The review chain skips to the next link; it is not an outage.
+#   other  the model's own failure, passed through.
+#
+# Test seams: KIPI_OPENCODE_BIN, KIPI_CODEX_BIN, KIPI_BEDROCK_PROBE (a command that
+# exits 0 for reachable). The probe costs one tiny Converse call (about 1 s).
+set -uo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OPENCODE="${KIPI_OPENCODE_BIN:-opencode}"
+CODEX="${KIPI_CODEX_BIN:-codex}"
+
+die() { echo "fleet-run: $*" >&2; exit 2; }
+# The reason for an exit 75 goes HERE, never to stderr. Callers capture 2>&1, and
+# is_environmental needs the marker to be the WHOLE output: a second explaining
+# line made the worker charge a Bedrock outage to the ticket (test-worker-build-route.sh
+# U2, red on the first draft of this door).
+unreachable() {  # unreachable <reason>
+  local log="${KIPI_STATE_DIR:-$HOME/.config/kipi}/fleet-run.log"
+  mkdir -p "$(dirname "$log")" 2>/dev/null && printf '%s %s\n' "$(date -u +%FT%TZ)" "$1" >> "$log" 2>/dev/null
+  echo "bedrock is unreachable"
+  exit 75
+}
+
+bedrock_env() {  # sets AWS_PROFILE and AWS_REGION from the table, or exits 75
+  local pr
+  pr="$(python3 "$HERE/model_route.py" bedrock 2>/dev/null)" || unreachable "no routes.bedrock row in model-routing.json"
+  export AWS_PROFILE="${pr% *}" AWS_REGION="${pr#* }"
+}
+
+probe() {  # probe <bedrock-model-id>
+  if [ -n "${KIPI_BEDROCK_PROBE:-}" ]; then
+    bash -c "$KIPI_BEDROCK_PROBE" _ "$1" >/dev/null 2>&1
+  else
+    python3 "$HERE/bedrock_review.py" probe --model "$1" >/dev/null
+  fi
+}
+
+# THE FIXED TEST BUDGET (ASK-7422). The founder's ruling is per-issue, not a
+# broad regression sweep. Prepended here, at the door, so EVERY build:bedrock
+# caller gets it; nothing downstream has to remember to add it.
+ergo_build_prompt() {  # ergo_build_prompt <ticket-prompt>
+  cat <<'EOF'
+TEST BUDGET (fixed per issue; this overrides any broader test habit):
+- Run the required check from this ticket plus one mutant per new decision point, each against the one test file that should kill it.
+- Run only the test file(s) named in this ticket and the one test file you add. Use at most one neighbouring test file, named by path, and only when it calls the changed function by name and the change alters that function's contract.
+- No main suite, no sweeps, no bare pytest over a directory. CI runs the full suite once per PR.
+
+EOF
+  printf '%s' "$1"
+}
+
+# EVERY SHELL COMMAND GETS A HARD 120s TIMEOUT (ASK-7422). OpenCode's own
+# foreground timer MOVES a command to the background at 120s; it does not stop
+# it, which is how 11 commands survived for hours. Its config has no hard bash
+# timeout either. The wrapper below is injected as this build's shell, so every
+# shell call, including a subagent's, runs under the same cap. The worker's
+# 1800s wall clock stays separate: this bounds one command, not the whole build.
+# KIPI_FLEET_SHELL_TIMEOUT is a test seam; the worker never sets it.
+SHELL_TIMEOUT_SECONDS=120
+case "${KIPI_FLEET_SHELL_TIMEOUT:-}" in
+  "") ;;
+  *[!0-9]*|0) echo "fleet-run: KIPI_FLEET_SHELL_TIMEOUT='${KIPI_FLEET_SHELL_TIMEOUT}' is not a positive whole number; using 120" >&2 ;;
+  *) SHELL_TIMEOUT_SECONDS="$KIPI_FLEET_SHELL_TIMEOUT" ;;
+esac
+export KIPI_FLEET_SHELL_TIMEOUT="$SHELL_TIMEOUT_SECONDS"
+
+# prepare_timeout_shell: write the shell wrapper and print its path. Kept in
+# KIPI_STATE_DIR rather than a shared /tmp path so another user cannot replace
+# a command runner between builds. The child deliberately stays in OpenCode's
+# process group: the worker's 1800s kill must still reach it.
+prepare_timeout_shell() {
+  local dir="${KIPI_STATE_DIR:-$HOME/.config/kipi}/fleet-shell"
+  local wrapper="$dir/opencode-shell-timeout" tmp="$dir/.opencode-shell-timeout.$$"
+  mkdir -p "$dir" 2>/dev/null || return 1
+  cat > "$tmp" <<'PY'
+#!/usr/bin/env python3
+import os
+import signal
+import subprocess
+import sys
+import time
+
+limit = int(os.environ.get("KIPI_FLEET_SHELL_TIMEOUT", "120"))
+shell = os.environ.get("KIPI_FLEET_REAL_SHELL") or os.environ.get("SHELL") or "/bin/zsh"
+if not os.path.isfile(shell) or not os.access(shell, os.X_OK):
+    shell = "/bin/zsh"
+# Keep the flags OpenCode passed before -c (it runs zsh as `-l -c`), and make the
+# shell a login shell either way: a non-login zsh never reads the profile, so
+# /opt/homebrew/bin (codex, kipi) is missing from PATH (PR #1286 review, major).
+argv = sys.argv[1:]
+if "-c" in argv:
+    flags, command = argv[:argv.index("-c")], " ".join(argv[argv.index("-c") + 1:argv.index("-c") + 2])
+else:
+    flags, command = [], " ".join(argv)
+if os.path.basename(shell) in ("zsh", "bash") and "-l" not in flags and "--login" not in flags:
+    flags = ["-l"] + flags
+
+
+def descendants(root):
+    try:
+        rows = subprocess.check_output(["ps", "-eo", "pid=,ppid="], text=True).splitlines()
+    except Exception:
+        return []
+    kids = {}
+    for row in rows:
+        parts = row.split()
+        if len(parts) != 2:
+            continue
+        try:
+            pid, ppid = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        kids.setdefault(ppid, []).append(pid)
+    found, stack = [], list(kids.get(root, ()))
+    while stack:
+        pid = stack.pop()
+        found.append(pid)
+        stack.extend(kids.get(pid, ()))
+    return found
+
+
+def alive(pid):
+    try:
+        stat = subprocess.check_output(["ps", "-o", "stat=", "-p", str(pid)],
+                                       text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        return False
+    return bool(stat) and not stat.startswith("Z")
+
+
+child = subprocess.Popen([shell, *flags, "-c", command])
+try:
+    rc = child.wait(timeout=limit)
+except subprocess.TimeoutExpired:
+    victims = descendants(child.pid) + [child.pid]
+    for pid in victims:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 1
+    while time.monotonic() < deadline and any(alive(pid) for pid in victims):
+        time.sleep(0.05)
+    for pid in victims:
+        if alive(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    try:
+        child.wait(timeout=1)
+    except Exception:
+        pass
+    shown = " ".join(command.split())
+    if len(shown) > 200:
+        shown = shown[:197] + "..."
+    print("fleet-run: HANG KILLED after %ss: %s" % (limit, shown), file=sys.stderr, flush=True)
+    sys.exit(124)
+sys.exit(128 + -rc if rc < 0 else rc)
+PY
+  chmod +x "$tmp" 2>/dev/null && mv -f "$tmp" "$wrapper" 2>/dev/null || {
+    rm -f "$tmp" 2>/dev/null
+    return 1
+  }
+  printf '%s\n' "$wrapper"
+}
+
+# OPENCODE_CONFIG_CONTENT sits above project config, so the build cannot be
+# talked out of its shell cap by a target repo's opencode.json. Existing content
+# is preserved; only `shell` is replaced.
+timeout_config() {  # timeout_config <wrapper>
+  python3 - "$1" <<'PY'
+import json, os, sys
+raw = os.environ.get("OPENCODE_CONFIG_CONTENT", "").strip()
+try:
+    cfg = json.loads(raw) if raw else {}
+except Exception:
+    cfg = {}
+if not isinstance(cfg, dict):
+    cfg = {}
+cfg["shell"] = sys.argv[1]
+print(json.dumps(cfg, separators=(",", ":")))
+PY
+}
+
+verb="${1:-}"; shift || true
+MODEL=""; DIR=""; PROMPT_FILE=""; CONTEXT_DIR=""; ROOT=""; CODEX_MODEL=""; SANDBOX="-s read-only"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --model) MODEL="${2:-}"; shift 2 ;;
+    --dir) DIR="${2:-}"; shift 2 ;;
+    --prompt-file) PROMPT_FILE="${2:-}"; shift 2 ;;
+    --context-dir) CONTEXT_DIR="${2:-}"; shift 2 ;;
+    --root) ROOT="${2:-}"; shift 2 ;;
+    --codex-model) CODEX_MODEL="${2:-}"; shift 2 ;;
+    --sandbox) SANDBOX="${2:-}"; shift 2 ;;
+    --) shift; break ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+case "$verb:$MODEL" in
+  build:bedrock:*)
+    id="${MODEL#bedrock:}"
+    [ -n "$DIR" ] && [ -d "$DIR" ] || die "build needs --dir <an existing tree>"
+    [ $# -ge 1 ] || die "build needs a prompt after --"
+    bedrock_env
+    probe "$id" || unreachable "$id did not answer a probe on profile $AWS_PROFILE/$AWS_REGION; the ticket is held, not built on Claude"
+    # --auto: headless, no permission prompts (proven 2026-12-19, opencode 1.19.5;
+    # there is no --standalone flag). Plain text out, not --format json, so the
+    # worker's log and its environmental classifier read the same bytes as before.
+    timeout_shell="$(prepare_timeout_shell)" || die "could not install the 120s shell timeout"
+    [ -x "$timeout_shell" ] || die "shell timeout wrapper is not executable: $timeout_shell"
+    OPENCODE_CONFIG_CONTENT="$(timeout_config "$timeout_shell")" || die "could not configure the shell timeout"
+    export OPENCODE_CONFIG_CONTENT
+    export KIPI_FLEET_REAL_SHELL="${KIPI_FLEET_REAL_SHELL:-${SHELL:-/bin/zsh}}"
+    exec "$OPENCODE" run -m "amazon-bedrock/$id" --auto --dir "$DIR" "$(ergo_build_prompt "$1")"
+    ;;
+  review:bedrock:*)
+    id="${MODEL#bedrock:}"
+    [ -n "$PROMPT_FILE" ] && [ -f "$PROMPT_FILE" ] || die "review needs --prompt-file <file>"
+    bedrock_env
+    _log="${KIPI_STATE_DIR:-$HOME/.config/kipi}/fleet-run.log"; mkdir -p "$(dirname "$_log")" 2>/dev/null || _log=/dev/null
+    python3 "$HERE/bedrock_review.py" review --model "$id" --prompt-file "$PROMPT_FILE" ${CONTEXT_DIR:+--context-dir "$CONTEXT_DIR"} 2>>"$_log"
+    rc=$?
+    [ "$rc" = 75 ] && unreachable "$id gave no review (bedrock_review.py exit 75)"
+    exit "$rc"
+    ;;
+  review:codex:primary|review:codex:secondary)
+    acct="${MODEL#codex:}"
+    home="$(python3 "$HERE/model_route.py" codex-home "$acct")" || die "no routes.codex_homes.$acct row"
+    # A presence test, never a read: the login file is a credential.
+    if [ ! -f "$home/auth.json" ]; then
+      echo "fleet-run: codex $acct login not provisioned here ($home has no auth.json); skipping this link" >&2
+      exit 76
+    fi
+    [ -n "$ROOT" ] && [ -n "$CODEX_MODEL" ] && [ $# -ge 1 ] || die "codex review needs --root, --codex-model and a prompt"
+    # The caller's sandbox reaches codex (pr-review-agent.sh CODEX_SANDBOX, pinned by
+    # test-review-blocked-verdict.sh); only "-s <mode>" is accepted, so the flag cannot
+    # smuggle a network grant or another option in. CODEX_HOME picks the account.
+    case "$SANDBOX" in "-s read-only"|"-s workspace-write") ;; *) die "--sandbox must be '-s read-only' or '-s workspace-write', got '$SANDBOX'" ;; esac
+    # shellcheck disable=SC2086  # "-s <mode>" is two words on purpose
+    CODEX_HOME="$home" exec "$CODEX" exec --ignore-user-config --skip-git-repo-check $SANDBOX --model "$CODEX_MODEL" -C "$ROOT" "$1"
+    ;;
+  codex-exec:)
+    exec "$CODEX" exec "$@"
+    ;;
+  *)
+    die "no route for verb '$verb' model '$MODEL' (expected build|review with bedrock:<id> or codex:<acct>, or codex-exec)"
+    ;;
+esac

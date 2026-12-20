@@ -103,6 +103,19 @@ git -C "$TREE" show --name-only --pretty= HEAD | grep -q 'probe' \
   && bad "a .probe sentinel rode along in the runner commit (PR #912 round 1)" \
   || ok "the .probe sentinels stay out of the runner commit"
 
+# 4b. A gitignored .linear-claims.json in the tree must not stop the commit
+#     (ASK-7425: git add with an exclude pathspec that names an ignored file
+#     exits 1, so ASK-7417's Ergo edits were left uncommitted).
+( cd "$TREE" && echo ".linear-claims.json" >> .gitignore && G add .gitignore && G commit -q -m ignore \
+  && echo '{}' > .linear-claims.json && echo "ergo edit" > d.txt )
+commit_runner_edits "$TREE" ASK-9 "Ergo edits beside an ignored claims file" \
+  && ok "an ignored .linear-claims.json does not stop the worker committing edits" \
+  || bad "an ignored .linear-claims.json stopped the commit (ASK-7425)" "$(tail -3 "$LOG")"
+git -C "$TREE" show --name-only --pretty= HEAD | grep -qx d.txt || bad "d.txt not in the commit"
+git -C "$TREE" show --name-only --pretty= HEAD | grep -q 'linear-claims' \
+  && bad "the claims file rode along in the runner commit" \
+  || ok "the claims file stays out of the runner commit"
+
 # 5. A run that hits the wall clock: RUN_TIMED_OUT=1, and the partial tree is
 #    saved as a WIP commit the next attempt starts from.
 run_bounded 1 bash -c "cd '$TREE' && echo partial > c.txt && sleep 10"
@@ -113,6 +126,19 @@ NEXT="$WORK/next"; git -C "$TREE" worktree add -q "$NEXT" HEAD 2>/dev/null
 [ "$(cat "$NEXT/c.txt" 2>/dev/null)" = "partial" ] \
   && ok "the next attempt starts from the WIP commit and has the partial work" \
   || bad "the WIP commit does not carry the partial tree"
+
+# 5b. The wall clock kills the runner's descendants, not just its outer shell.
+# The heartbeat is a grandchild bash loop; a kill of only the outer bash leaves
+# it writing, which is exactly how an OpenCode subagent used to outlive a run.
+HEARTBEAT="$WORK/heartbeat"
+run_bounded 1 bash -c "bash -c 'while :; do echo tick >> \"$HEARTBEAT\"; sleep 0.2; done' & wait"
+ticks_at_return="$(wc -l < "$HEARTBEAT" 2>/dev/null || echo 0)"
+sleep 1
+ticks_after_wait="$(wc -l < "$HEARTBEAT" 2>/dev/null || echo 0)"
+[ "$ticks_at_return" = "$ticks_after_wait" ] \
+  && ok "the wall-clock kill reached the child and grandchild" \
+  || bad "a descendant outlived the wall clock ($ticks_at_return -> $ticks_after_wait ticks)"
+
 run_bounded 5 true
 [ "${RUN_TIMED_OUT:-}" = "0" ] && ok "a run that finishes in time reads RUN_TIMED_OUT=0" \
   || bad "a fast run read RUN_TIMED_OUT='${RUN_TIMED_OUT:-}'"
