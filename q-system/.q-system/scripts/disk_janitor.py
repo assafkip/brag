@@ -33,11 +33,11 @@ that incident:
   SYMLINKS    never followed; a symlinked entry is skipped.
   DRY DEFAULT --dry prints the plan and deletes nothing; only --apply deletes.
   LOG         one JSON line per action in ~/.config/kipi/disk-janitor.log.
-  ALERT       free space still under FLOOR_GB after --apply, or any delete error,
-              goes to slack-notify.sh (Sana's Linear triage, founder-notifications.md).
-              Once per run, on state, never per item. Under HARD_FLOOR_GB it pages
-              once per episode (state in disk-janitor-floor.json; re-armed when
-              free space is back over HARD_REARM_GB).
+  ALERT       a delete error goes to slack-notify.sh (Sana's Linear triage,
+              founder-notifications.md), once per run: a builder can fix it.
+              Free space still under FLOOR_GB, or under HARD_FLOOR_GB, after
+              --apply is a LOG line only (founder ruling 2026-12-21, ASK-7790:
+              "Never open a ticket on that stop").
   ONE WRITER  --apply and --floor-check hold an flock on disk-janitor.lock; a
               second run exits 0 and logs that it waited for nobody.
 
@@ -71,7 +71,8 @@ Test env overrides (all optional): JANITOR_HOME, JANITOR_TMPBASE, JANITOR_NOW
 lsof census), JANITOR_NO_OPENFILES=1 (skip the per-rule lsof +D check),
 JANITOR_NO_NOTIFY=1, JANITOR_REPO (where slack-notify.sh lives),
 JANITOR_CLAUDETMP (the Claude temp root), JANITOR_GH (the gh binary),
-JANITOR_FREE_GB (the free-space reading), JANITOR_PROCS (JSON list of {start, exe},
+JANITOR_FREE_GB (the free-space reading; also the free-disk check before an
+OpenCode VACUUM), the OpenCode db is read under JANITOR_HOME (ASK-7844), JANITOR_PROCS (JSON list of {start, exe},
 or null for an unreadable process table), JANITOR_APPS (where installed apps live). Tests: test_disk_janitor_reclaim.py. JANITOR_NO_UV=1 skips `uv cache prune` (tests set it).
 """
 import argparse
@@ -80,6 +81,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -140,6 +142,24 @@ def floor_gb():
     return FLOOR_GB
 
 
+def memory_cause():
+    """memory_cause.py's one line, found like worktree-disk-floor.py (ASK-7790):
+    on 2026-12-21 the low disk was swap. Never raises."""
+    import importlib.util
+    for d in _floor_script_dirs():
+        path = os.path.join(d, "memory_cause.py")
+        if not os.path.isfile(path):
+            continue
+        try:
+            spec = importlib.util.spec_from_file_location("memory_cause", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod.cause_line()
+        except Exception:
+            break
+    return "swap: could not read"
+
+
 def largest_dirs(home, min_gb=2.0, top=5, per_dir_s=60.0, total_s=240.0):
     """The biggest directories directly under `home`, for the exhausted alert.
 
@@ -186,10 +206,8 @@ def exhausted_message(after, floor, home, **census_kw):
     return msg + ("; largest under ~: " + "; ".join(parts) if parts else
                   "; no directory under ~ is over the census size")
 # ASK-4228: 2 GB is where reviews started dying on ENOSPC (189 MiB free on
-# 2026-11-09). Re-arm at 5 GB so free space hovering at the line pages once, not
-# on every 5-minute check.
+# 2026-11-09).
 HARD_FLOOR_GB = 2.0
-HARD_REARM_GB = 5.0
 FLOOR_COOLDOWN_S = 3600.0
 UUID_RE = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 # pr-review-agent.sh names a tree artifact_key(<owner>/<repo>, n): '/' -> '_'.
@@ -206,7 +224,7 @@ class Rule(object):
     def __init__(self, name, parents, kind="dir", match=r".*", min_age_days=7,
                  git_gate=False, open_files_gate=False, recursive=False, note="",
                  parent_match=None, gate=None, apply_switch=None, floor_min_age_days=None, wt_child=None, unlock=False,
-                 shared_probe=None, ignored_dirty=False):
+                 shared_probe=None, ignored_dirty=False, listed=None):
         self.name = name
         self.parents = parents
         self.kind = kind                    # "dir" or "file"
@@ -239,6 +257,10 @@ class Rule(object):
         # True for the worktree rules: any ignored path except Python byte-code caches
         # (IGNORED_REGENERABLE) is a keep.
         self.ignored_dirty = ignored_dirty
+        # ASK-7790: `listed(ctx)` returns the only real paths this rule may consider.
+        # Without it reaper-orphans walked and logged 3,137 dirs per run under
+        # /private/tmp to find 7. The other gates still run on what it lists.
+        self.listed = listed
 
 
 def finished_pr_gate(ctx, path):
@@ -542,6 +564,137 @@ def clone_shares_app_blocks(ctx, path):
         return False
 
 
+ORPHAN_MANIFEST = "worktree-orphans.jsonl"
+
+
+def tree_fingerprint(path):
+    """sha256 over every entry's relative path, type, size, mode, mtime_ns and
+    content (a symlink's target), symlinks not followed. ASK-7790 review #1354: a manifest row named only a
+    path, so work written after the archive, or a new tree at the same path,
+    would have been deleted unarchived. The janitor deletes only when this
+    matches the value recorded at archive time. The same function is in
+    worktree-reaper.py and disk_janitor.py; a test pins that they agree."""
+    import hashlib as _h, stat as _s
+    h = _h.sha256()
+    for root, dirs, files in os.walk(path, followlinks=False):
+        dirs.sort()
+        for name in sorted(dirs + files):
+            p = os.path.join(root, name)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                h.update(b"?" + p.encode("utf-8", "surrogateescape"))
+                continue
+            kind = "d" if _s.S_ISDIR(st.st_mode) else "l" if _s.S_ISLNK(st.st_mode) else "f"
+            rel = os.path.relpath(p, path)
+            h.update(("%s\0%s\0%d\0%o\0%d\n" % (rel, kind, st.st_size, st.st_mode, st.st_mtime_ns))
+                     .encode("utf-8", "surrogateescape"))
+            # The bytes too (review #1354 round 2): a same-size rewrite with its
+            # mtime put back must not match. Orphans are capped at salvage_max_mb.
+            try:
+                if kind == "l":
+                    h.update(os.readlink(p).encode("utf-8", "surrogateescape"))
+                elif _s.S_ISREG(st.st_mode):
+                    with open(p, "rb") as fh:
+                        for chunk in iter(lambda: fh.read(1 << 20), b""):
+                            h.update(chunk)
+            except OSError:
+                h.update(b"?unreadable")
+    return h.hexdigest()
+
+
+def orphan_manifest_trees(ctx):
+    """Real paths the reaper recorded as archived orphans. Read once per run."""
+    if getattr(ctx, "_orphan_trees", None) is None:
+        found = set()
+        try:
+            with open(os.path.join(_kipi_dir(ctx.home), ORPHAN_MANIFEST), encoding="utf-8") as fh:
+                for raw in fh:
+                    try:
+                        rec = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(rec, dict) and rec.get("tree"):
+                        found.add(rec["tree"])
+        except OSError:
+            pass
+        ctx._orphan_trees = found
+    return ctx._orphan_trees
+
+
+def orphan_archived_gate(ctx, path):
+    """ASK-7790. Pass only a tree git has lost (its .git file names a git dir that
+    is gone) whose folder worktree-reaper.py has archived to a tar it listed back,
+    recorded in ~/.config/kipi/worktree-orphans.jsonl. Founder, 2026-12-21: "I
+    don't think any work tree anywhere should be untouched forever." Measured that
+    day: 7 such trees, kept by every rule because git could not read them."""
+    try:
+        with open(os.path.join(path, ".git"), encoding="utf-8", errors="replace") as fh:
+            line = fh.readline().strip()
+    except OSError:
+        return ("skip-not-orphan", "no readable .git file")
+    if not line.startswith("gitdir: "):
+        return ("skip-not-orphan", ".git is not a gitdir pointer")
+    gd = line[len("gitdir: "):].strip()
+    if os.path.exists(gd if os.path.isabs(gd) else os.path.join(path, gd)):
+        return ("skip-not-orphan", "its git dir still exists; git owns this tree")
+    real = os.path.realpath(path)
+    fp, stale = None, False
+    try:
+        with open(os.path.join(_kipi_dir(ctx.home), ORPHAN_MANIFEST), encoding="utf-8") as fh:
+            for raw in fh:
+                try:
+                    rec = json.loads(raw)
+                except ValueError:
+                    continue
+                if (rec.get("tree") == real and rec.get("verified") is True
+                        and os.path.isfile(rec.get("tar") or "") and os.path.getsize(rec["tar"]) > 0):
+                    fp = fp if fp is not None else tree_fingerprint(real)
+                    if rec.get("fingerprint") == fp:
+                        return None
+                    stale = True
+    except OSError:
+        pass
+    if stale:
+        return ("skip-changed", "the tree changed since worktree-reaper.py archived it")
+    return ("skip-no-archive", "no verified archive recorded by worktree-reaper.py")
+
+
+# ASK-7790. Temp folders that named tests and scripts make, each with the repo file
+# that makes it. On 2026-12-22 the temp folder held 18,615 entries; these prefixes
+# were over 10,000 of them, and no rule matched any. A prefix is listed only with
+# its creator: the reclaim test fails when that file is gone or no longer carries
+# the prefix, so a rename drops the row instead of leaving a match nobody owns.
+TEST_TEMP_PREFIXES = (
+    ("mcpsql-", "q-system/.q-system/tests/test_destructive_op_mcp_sql.py"),
+    ("rtflags-", "q-system/.q-system/tests/test_destructive_op_runtime_flags.py"),
+    ("fleetprefix-", "q-system/.q-system/tests/test_destructive_op_fleet_prefix.py"),
+    ("argvspell-", "q-system/.q-system/tests/test_guard_argv_spellings.py"),
+    ("mrs-home-", "q-system/.q-system/scripts/test_memory_ruling_select.py"),
+    ("ecl-home-", "q-system/.q-system/scripts/test_enforcement_claim_lint.py"),
+    ("ecl-root-", "q-system/.q-system/scripts/test_enforcement_claim_lint.py"),
+    ("started-window-", "q-system/.q-system/scripts/test/test_started_window_evidence.py"),
+    ("arm-new-jobs-", "q-system/.q-system/scripts/test/test-updater-arms-new-jobs.py"),
+    ("kipi-model-gate-pytest-", "plugins/kipi-core/voiceloop/model_gate.py"),
+)
+TEST_TEMP_RE = r"^(?:%s)" % "|".join(re.escape(p) for p, _ in TEST_TEMP_PREFIXES)
+# model_gate.py names its folder after the pytest process that owns it.
+_PID_NAMED_RE = re.compile(r"^kipi-model-gate-pytest-([0-9]+)$")
+
+
+def test_temp_gate(ctx, path):
+    """tmp-test-prefixes: keep a folder that holds a .git anywhere (a test repo or
+    a registered worktree; git, not this rule, decides those), and a pid-named
+    folder whose pid still runs. The age and live-census gates run before this."""
+    m = _PID_NAMED_RE.match(os.path.basename(path))
+    if m and _pid_alive(int(m.group(1))):
+        return ("skip-pid-live", "its creator pid %s is running" % m.group(1))
+    for root, dirs, files in os.walk(path, followlinks=False):
+        if ".git" in dirs or ".git" in files:
+            return ("skip-git", "holds a .git at %s" % os.path.relpath(root, path))
+    return None
+
+
 RULES = [
     # 1 day, not 2: the 2026-09-10 burst was still "young" at the first live dry
     # run and the disk had 6 GB left. A mkdtemp dir a process still uses shows
@@ -552,6 +705,12 @@ RULES = [
          note="python tempfile.mkdtemp leak; 2026-09-10 burst: 8,776 dirs, 16.7 GB"),
     Rule("tmp-pymp", ["{TMP}/T"], match=r"^pymp-", min_age_days=1,
          note="multiprocessing temp dirs left by killed workers"),
+    # ASK-7790: one day untouched in both triggers, never shorter under the floor:
+    # these are fixtures a running suite may still read, and a day is the bound the
+    # 2026-12-22 cleanup used by hand.
+    Rule("tmp-test-prefixes", ["{TMP}/T"], match=TEST_TEMP_RE, min_age_days=1,
+         gate=test_temp_gate,
+         note="ASK-7790: temp folders of named tests; TEST_TEMP_PREFIXES names each creator"),
     # ORDER MATTERS (codex review, PR 841): this must run before tmp-mktemp-shell. That rule
     # matches the same dirs at 7 days and rmtrees them without pruning the repo
     # registration behind wt/, which leaves a stale .git/worktrees entry.
@@ -616,6 +775,12 @@ RULES = [
     Rule("docker-install-leftover", ["{HOME}/Library/Application Support/com.docker.install"],
          match=r"^in_progress$", min_age_days=1),
     Rule("npx-cache", ["{HOME}/.npm/_npx"], min_age_days=30),
+    # ASK-7790: age 0, the archive is the gate. The reaper archives an orphan
+    # only once it reads it, and the live gate still keeps a tree a process holds.
+    Rule("reaper-orphans", ["{HOME}/.config/kipi/review-trees", "{HOME}/.config/kipi/worktrees",
+                            "{CLAUDETMP}/*/*", "{CLAUDETMP}/*/*/scratchpad", "{SYSTMP}"],
+         min_age_days=0, gate=orphan_archived_gate, listed=orphan_manifest_trees,
+         note="ASK-7790: trees git has lost, archived and recorded by worktree-reaper.py"),
 ]
 
 
@@ -648,7 +813,14 @@ class Ctx(object):
         self.tmp = os.path.realpath(os.environ.get("JANITOR_TMPBASE") or _darwin_tmp_base())
         self.claudetmp = os.path.realpath(os.environ.get("JANITOR_CLAUDETMP")
                                           or "/tmp/claude-%d" % os.getuid())
-        self.roots = [self.home, self.tmp, self.claudetmp]
+        # ASK-7790: /private/tmp, for the reaper-orphans rule only. No other rule
+        # names a {SYSTMP} parent, and that rule deletes only a folder the reaper
+        # has archived and recorded.
+        self.systmp = os.path.realpath(os.environ.get("JANITOR_SYSTMP") or "/private/tmp")
+        self.roots = [self.home, self.tmp, self.claudetmp, self.systmp]
+        # The one root that may itself be a rule's parent: reaper-orphans lists
+        # /private/tmp's direct children. Every other parent sits under a root.
+        self.parent_roots = {self.systmp}
         self.log_path = _log_path(self.home)
         self.run_id = uuid.uuid4().hex[:8]
         self.config, self.config_path = load_config(self.home)
@@ -1014,7 +1186,8 @@ def consider(ctx, rule, parent, path):
         ctx.bump(rule.name, "refuse")
         ctx.log(rule.name, path, "refuse", reason="not a direct child of the rule parent")
         return "refuse"
-    if not inside_roots(ctx, path) or not inside_roots(ctx, parent):
+    if not inside_roots(ctx, path) or not (inside_roots(ctx, parent)
+                                           or os.path.realpath(parent) in ctx.parent_roots):
         ctx.bump(rule.name, "refuse")
         ctx.log(rule.name, path, "refuse", reason="outside HOME and the temp base")
         return "refuse"
@@ -1127,7 +1300,7 @@ def expand_parents(ctx, rule):
     out = []
     for pat in rule.parents:
         pat = pat.replace("{HOME}", ctx.home).replace("{TMP}", ctx.tmp).replace(
-            "{CLAUDETMP}", ctx.claudetmp)
+            "{CLAUDETMP}", ctx.claudetmp).replace("{SYSTMP}", ctx.systmp)
         for p in sorted(glob.glob(pat)):
             if not os.path.isdir(p) or os.path.islink(p):
                 continue
@@ -1162,6 +1335,9 @@ def run_rule(ctx, rule):
             entries = sorted(os.listdir(parent))
         except OSError:
             continue
+        if rule.listed is not None:
+            wanted = rule.listed(ctx)
+            entries = [n for n in entries if os.path.realpath(os.path.join(parent, n)) in wanted]
         for name in entries:
             consider(ctx, rule, parent, os.path.join(parent, name))
 
@@ -1191,6 +1367,135 @@ def uv_prune(ctx):
                 reason=(r.stderr or r.stdout).strip()[-200:])
     except (OSError, subprocess.TimeoutExpired) as e:
         ctx.log("uv-prune", ctx.home, "skip", reason=str(e))
+
+
+# ----------------------------------------------------------------------------
+# OpenCode event log (ASK-7844)
+#
+# Founder 2026-12-21: "Should we trim the OpenCode database that we don't need?"
+# then "Yeah, do that". ~/.local/share/opencode/opencode.db was 5.27 GB, 4.3 GB
+# of it the append-only `event` table (874k rows); upstream has no retention
+# (anomalyco/opencode 33356, 47223, 61664, closed not planned) and every
+# fleet-run.sh build writes a new session. Proof the rows are not needed here:
+# `opencode export` of one session was byte-identical before and after its 367
+# event rows went, because the chat is read from `message` and `part`. That proof
+# only covers a store with no sync, so each guard below refuses the cases it does
+# not cover. A refusal is a logged skip, never a janitor error: a busy or odd db
+# must not turn the 04:30 run red. Only `event` rows are ever deleted.
+
+OPENCODE_EVENTS = "opencode-events"
+OPENCODE_IDLE_HOURS = 6.0
+# VACUUM rewrites the whole file (it needs the db's size again in free disk), and
+# SQLite reuses free pages for new events anyway. Under 1 GB of freelist the
+# rewrite costs more than it returns; the first trim freed ~2.9 GB, a day of
+# fleet runs frees far less, so the rewrite happens when a backlog is real.
+OPENCODE_VACUUM_FREELIST_BYTES = 1e9    # disk-janitor.json opencode_vacuum_min_gb overrides
+OPENCODE_SCHEMA = {"session": ("id", "time_updated"), "event": ("aggregate_id",),
+                   "message": ("session_id",), "part": ("session_id",),
+                   "workspace": ("id",), "session_share": ("session_id",)}
+
+
+def _opencode_db(ctx):
+    return os.path.join(ctx.home, ".local", "share", "opencode", "opencode.db")
+
+
+def _opencode_db_open(ctx, db):
+    """True when a live process holds the db, its WAL or its shm; None when the
+    census failed (unknown is never "closed")."""
+    if not ctx.live_ok:
+        return None
+    real = os.path.realpath(db)
+    return any(p in ctx.live_set for p in (real, real + "-wal", real + "-shm"))
+
+
+def opencode_event_trim(ctx):
+    """Delete `event` rows of OpenCode sessions idle over opencode_idle_hours,
+    then VACUUM when the freelist is worth it. Returns the one report line."""
+    name = OPENCODE_EVENTS
+    db = _opencode_db(ctx)
+    if not os.path.isfile(db):
+        ctx.log(name, db, "skip", reason="no opencode db")
+        return "%s: skip, no db at %s" % (name, db)
+    try:
+        idle_h = float(ctx.config.get("opencode_idle_hours", OPENCODE_IDLE_HOURS))
+    except (TypeError, ValueError):
+        idle_h = OPENCODE_IDLE_HOURS
+    try:
+        vac_min = float(ctx.config.get("opencode_vacuum_min_gb", OPENCODE_VACUUM_FREELIST_BYTES / 1e9)) * 1e9
+    except (TypeError, ValueError):
+        vac_min = float(OPENCODE_VACUUM_FREELIST_BYTES)
+
+    def skip(why):
+        ctx.counts.setdefault(name, {})["skip"] = 1
+        ctx.log(name, db, "skip", reason=why)
+        return "%s: skip, %s" % (name, why)
+
+    try:
+        # --dry opens read-only, so the live proof cannot write the store.
+        uri = "file:%s%s" % (db, "?mode=ro" if ctx.mode != "apply" else "")
+        con = sqlite3.connect(uri, uri=True, timeout=2, isolation_level=None)
+    except sqlite3.Error as e:
+        return skip("cannot open (%s)" % e)
+    try:
+        con.execute("PRAGMA busy_timeout=2000")
+        for table, cols in sorted(OPENCODE_SCHEMA.items()):
+            have = set(r[1] for r in con.execute("PRAGMA table_info(%s)" % table))
+            missing = [c for c in cols if c not in have]
+            if missing:
+                return skip("schema: %s lacks %s" % (table, ",".join(missing)))
+        n = dict((t, con.execute("SELECT count(*) FROM (SELECT 1 FROM %s LIMIT 1)" % t).fetchone()[0])
+                 for t in ("message", "part", "workspace", "session_share"))
+        if not n["message"] or not n["part"]:
+            return skip("refused: message or part is empty; events may be the only copy")
+        if n["workspace"] or n["session_share"]:
+            return skip("refused: workspace or session_share rows exist; the export proof does not cover sync")
+        cutoff_ms = int((ctx.now - idle_h * 3600) * 1000)
+        ids = [r[0] for r in con.execute(
+            "SELECT id FROM session WHERE time_updated < ? ORDER BY time_updated", (cutoff_ms,))]
+        rows = con.execute("SELECT count(*) FROM event WHERE aggregate_id IN "
+                           "(SELECT id FROM session WHERE time_updated < ?)", (cutoff_ms,)).fetchone()[0]
+        page = con.execute("PRAGMA page_size").fetchone()[0]
+        size0 = os.path.getsize(db)
+        deleted = 0
+        if ctx.mode == "apply":
+            for k, sid in enumerate(ids, 1):
+                deleted += con.execute("DELETE FROM event WHERE aggregate_id = ?", (sid,)).rowcount
+                if k % 25 == 0:
+                    # A 4 GB delete in one go grew the WAL to GBs; checkpoint as it goes.
+                    con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        # A dry run deletes nothing, so it reports the freelist as it is now.
+        freelist = con.execute("PRAGMA freelist_count").fetchone()[0] * page
+        held = _opencode_db_open(ctx, db)
+        if freelist < vac_min:
+            vac = "no vacuum (freelist %.2f GB < %.2f GB)" % (freelist / 1e9, vac_min / 1e9)
+        elif held is None:
+            vac = "no vacuum (lsof census failed; cannot tell if opencode has the db open)"
+        elif held:
+            vac = "no vacuum (an opencode process has the db open)"
+        elif free_gb(os.path.dirname(db)) * 1e9 < size0:
+            vac = "no vacuum (free disk under the db size %.2f GB)" % (size0 / 1e9)
+        elif ctx.mode != "apply":
+            vac = "would vacuum (freelist %.2f GB)" % (freelist / 1e9)
+        else:
+            con.execute("VACUUM")
+            con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            vac = "vacuumed"
+        size1 = os.path.getsize(db)
+        ctx.counts[name] = {"sessions": len(ids), "rows": deleted if ctx.mode == "apply" else rows}
+        if size0 > size1:
+            ctx.bytes[name] = size0 - size1
+        verb = "deleted" if ctx.mode == "apply" else "would delete"
+        ctx.log(name, db, "trim" if ctx.mode == "apply" else "plan", nbytes=size0 - size1,
+                reason="%s %d event rows from %d sessions idle over %gh; %s" % (
+                    verb, ctx.counts[name]["rows"], len(ids), idle_h, vac))
+        return "%s: %s %d event rows from %d sessions idle over %gh; db %.2f GB; %s" % (
+            name, verb, ctx.counts[name]["rows"], len(ids), idle_h, size1 / 1e9, vac)
+    except sqlite3.Error as e:
+        # "database is locked" after the 2s busy timeout lands here: skip this run.
+        return skip("sqlite: %s" % e)
+    finally:
+        con.close()
 
 
 def free_gb(path):
@@ -1245,28 +1550,21 @@ def save_floor_state(home, state):
     os.replace(tmp, path)
 
 
-def hard_floor(ctx, free, may_page):
-    """Page once per episode under HARD_FLOOR_GB; re-arm over HARD_REARM_GB.
-    Returns True when this call paged."""
-    state = load_floor_state(ctx.home)
-    paged = state.get("hard_paged") is True
-    if free < 0:
+def hard_floor(ctx, free):
+    """Log, never page, under HARD_FLOOR_GB. Returns True when it logged.
+    The page this replaced went through slack-notify.sh to alert-to-linear,
+    whose disk-low route refuses it as "no consumer" (noise.log): it reached
+    nobody, and the founder's 2026-12-21 ruling bars a ticket for a free-disk
+    level anyway (ASK-7790). So the hard_paged episode state went with it."""
+    if free < 0 or free >= HARD_FLOOR_GB:
         return False
-    if free >= HARD_REARM_GB:
-        if paged:
-            state["hard_paged"] = False
-            state["rearmed_at"] = _iso(ctx.now)
-            save_floor_state(ctx.home, state)
-        return False
-    if free < HARD_FLOOR_GB and may_page and not paged:
-        notify(ctx, "disk-janitor: PAGE internal disk at %.2f GB free after cleanup, under the %.0f GB "
-                    "hard floor; jobs that write to disk will fail. Junk rules are exhausted; see "
-                    "~/.config/kipi/disk-janitor.log run %s for what is left" % (free, HARD_FLOOR_GB, ctx.run_id))
-        state["hard_paged"] = True
-        state["hard_paged_at"] = _iso(ctx.now)
-        save_floor_state(ctx.home, state)
-        return True
-    return False
+    line = ("disk-janitor: HARD FLOOR internal disk at %.2f GB free after cleanup, under the %.0f GB "
+            "hard floor; jobs that write to disk will fail. Junk rules are exhausted; see "
+            "~/.config/kipi/disk-janitor.log run %s for what is left; %s" % (
+                free, HARD_FLOOR_GB, ctx.run_id, memory_cause()))
+    ctx.log("floor", "", "hard-floor", reason=line)
+    print(line)
+    return True
 
 
 def notify(ctx, line):
@@ -1307,11 +1605,14 @@ def main(argv=None):
         for r in RULES:
             print("%-26s %-4s age>=%-5s git=%s open=%s  %s" % (
                 r.name, r.kind, "%gd" % r.min_age_days, r.git_gate, r.open_files_gate, ", ".join(r.parents)))
+        print("%-26s rows idle>=%gh (opencode_idle_hours)  ~/.local/share/opencode/opencode.db" % (
+            OPENCODE_EVENTS, OPENCODE_IDLE_HOURS))
         return 0
 
     wanted = [s.strip() for s in args.rules.split(",") if s.strip()]
     rules = [r for r in RULES if not wanted or r.name in wanted]
-    unknown = set(wanted) - set(r.name for r in RULES)
+    args.opencode = not wanted or OPENCODE_EVENTS in wanted
+    unknown = set(wanted) - set(r.name for r in RULES) - {OPENCODE_EVENTS}
     if unknown:
         print("unknown rules: %s" % ", ".join(sorted(unknown)), file=sys.stderr)
         return 2
@@ -1349,16 +1650,13 @@ def floor_check(args, rules):
         state = load_floor_state(home)
         if free < 0:
             return 0
-        if free >= HARD_REARM_GB and state.get("hard_paged") is True:
-            state["hard_paged"] = False
-            state["rearmed_at"] = _iso(_now())
-            save_floor_state(home, state)
         if free >= args.floor_gb:
             return 0
         last = float(state.get("last_floor_run") or 0)
         if free >= HARD_FLOOR_GB and _now() - last < FLOOR_COOLDOWN_S:
             return 0
         state["last_floor_run"] = _now()
+        state["memory_cause"] = memory_cause()   # ASK-7790: a field, never a ticket
         save_floor_state(home, state)
         return run_janitor("apply", rules, args, trigger="floor")
     finally:
@@ -1370,6 +1668,7 @@ def run_janitor(mode, rules, args, trigger="run"):
     before = free_gb(ctx.home)
     for rule in rules:
         run_rule(ctx, rule)
+    oc_line = opencode_event_trim(ctx) if getattr(args, "opencode", True) else ""
     if ctx.mode == "apply":
         prune_worktrees(ctx)
         uv_prune(ctx)
@@ -1383,7 +1682,7 @@ def run_janitor(mode, rules, args, trigger="run"):
                "free_gb_after": round(after, 2), "targets": n_delete,
                "bytes": total_bytes, "errors": ctx.errors, "rules": ctx.counts,
                "report_only_targets": n_report, "report_only_bytes": ctx.report_bytes,
-               "shared_bytes_not_freed": ctx.shared_bytes}
+               "shared_bytes_not_freed": ctx.shared_bytes, "opencode": oc_line}
     _append_json(ctx.log_path, {"ts": _iso(time.time()), "summary": summary})
 
     if args.json:
@@ -1399,6 +1698,8 @@ def run_janitor(mode, rules, args, trigger="run"):
                 extra = "  (report-only: would free %.2f GB)" % (ctx.report_bytes[name] / 1e9)
             print("  %-26s %s  %.2f GB%s" % (name, " ".join("%s=%d" % kv for kv in sorted(c.items())),
                                             ctx.bytes.get(name, 0) / 1e9, extra))
+        if oc_line:
+            print("  " + oc_line)
         if ctx.shared_bytes:
             print("  shared with an app (APFS clone, not counted as freed): %.2f GB du" % (
                 sum(ctx.shared_bytes.values()) / 1e9))
@@ -1410,14 +1711,17 @@ def run_janitor(mode, rules, args, trigger="run"):
                 print("  %8.2f GB  %-22s %s" % (nb / 1e9, rname, path))
 
     if ctx.mode == "apply":
-        paged = hard_floor(ctx, after, may_page=True)
+        hard = hard_floor(ctx, after)
         if ctx.errors:
             notify(ctx, "disk-janitor: %d delete errors on run %s; see ~/.config/kipi/disk-janitor.log" % (
                 ctx.errors, ctx.run_id))
-        elif not paged and ctx.trigger != "floor" and after >= 0 and after < args.floor_gb:
+        elif not hard and ctx.trigger != "floor" and after >= 0 and after < args.floor_gb:
             # The floor job runs hourly while under FLOOR_GB; this line stays the
-            # daily run's, or it would repeat every hour.
-            notify(ctx, exhausted_message(after, args.floor_gb, ctx.home))
+            # daily run's, or it would repeat every hour. A log line, not a ticket
+            # (ASK-7790 ruling): the 2026-12-21 low disk was swap, not junk.
+            line = exhausted_message(after, args.floor_gb, ctx.home) + "; " + memory_cause()
+            ctx.log("floor", "", "exhausted", reason=line)
+            print(line)
     return 1 if ctx.errors else 0
 
 

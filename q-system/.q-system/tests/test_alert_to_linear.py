@@ -213,6 +213,10 @@ def isolated_state(tmp_path, monkeypatch):
     # this file writes one. It must be a tmp file: a queued fixture message on
     # the real queue is filed for real by the next good run (the ASK-635 shape).
     monkeypatch.setenv("KIPI_LINEAR_QUEUE", str(tmp_path / "linear-queue.jsonl"))
+    # These tests cover routing, the repeat path and the retry queue, not
+    # RULE-2026-12-21-NOUNBUILDABLE: their synthetic lines name no file, so the
+    # builder-target gate is held open. The real gate runs in test_no_unbuildable_tickets.py.
+    monkeypatch.setattr(mod, "no_builder_target", lambda *a, **k: "")
     return tmp_path
 
 
@@ -257,6 +261,17 @@ def test_recurrence_after_close_opens_a_fresh_ticket(isolated_state, monkeypatch
     fake.state_type = "completed"
     code, line = mod.file_alert(AUTOCOMMIT[1], now=2000.0)
     assert code == mod.EXIT_OK and fake.created == 2, "closed ticket was not re-raised"
+
+
+def test_recurrence_after_a_duplicate_close_opens_a_fresh_ticket(isolated_state, monkeypatch):
+    """"duplicate" is a closed state type on this team (ASK-7845). Read as open,
+    a refire was counted onto the closed duplicate and never filed."""
+    fake = FakeLinear()
+    monkeypatch.setattr(mod, "_load_linear", lambda: fake)
+    mod.file_alert(AUTOCOMMIT[0], now=1000.0)
+    fake.state_type = "duplicate"
+    code, line = mod.file_alert(AUTOCOMMIT[1], now=2000.0)
+    assert code == mod.EXIT_OK and fake.created == 2, line
 
 
 def test_missing_key_is_reported_not_swallowed(isolated_state, monkeypatch):
@@ -797,6 +812,10 @@ def no_registry_env(monkeypatch, tmp_path):
     empty_home.mkdir()
     monkeypatch.setenv("HOME", str(empty_home))
     monkeypatch.setenv("PATH", str(tmp_path / "nowhere"))
+    # These tests cover routing, the repeat path and the retry queue, not
+    # RULE-2026-12-21-NOUNBUILDABLE: their synthetic lines name no file, so the
+    # builder-target gate is held open. The real gate runs in test_no_unbuildable_tickets.py.
+    monkeypatch.setattr(mod, "no_builder_target", lambda *a, **k: "")
     return empty_home
 
 

@@ -201,8 +201,11 @@ STATES_Q = """query($k:String!){teams(filter:{key:{eq:$k}}){nodes{
 
 
 def fetch_open(ls, project: str | None) -> list:
+    # "duplicate" is a CLOSED state type on this team (SUBJECT_CLOSED_TYPES says
+    # so). Left in, 67 closed tickets read as open every night and the lane
+    # refused each one for its state (ASK-7845, measured 2026-12-21).
     f = {"team": {"key": {"eq": TEAM_KEY}},
-         "state": {"type": {"nin": ["completed", "canceled"]}}}
+         "state": {"type": {"nin": ["completed", "canceled", "duplicate"]}}}
     out, after = [], None
     while True:
         page = (ls.graphql(ISSUES_Q, {"f": f, "a": after}) or {}).get("issues") or {}
@@ -653,6 +656,44 @@ HELD_COMMENTS_Q = """query($id:String!){issue(id:$id){
 # cannot hold the model batch behind 59 reads; what is not read stays held tonight.
 REENTRY_MAX_READS = 80
 
+# THE SECOND RECURRENCE IS PROMOTED, NEVER HELD A THIRD TIME (ASK-7774). On
+# 2026-12-21, 11 of the 13 alerts released at 11:06 AM PT were held again in the
+# same run (ASK-7814, ASK-7108 ...): release, re-judge, HOLD, every night, and the
+# quiet close never fires on an alert that keeps firing. Promote, not fold into a
+# digest: a condition that fired again after two holds is persistent, the worker
+# is the one consumer that ends it (fix the condition or the detector), and a
+# digest would only move the wait. The Definition of Ready is generated, no model.
+RECURRED_EVENT = "it recurred since the hold"
+REHOLD_LIMIT = 1        # re-entries on recurrence before the next one promotes
+
+
+def recurrence_reentries(comments: list | None) -> int:
+    """How many re-entry notes this alert already carries for a recurrence. Pure."""
+    return sum(1 for _, body in comments or ()
+               if REENTRY_MARKER in body and RECURRED_EVENT in body)
+
+
+def recurring_dor(issue: dict, events: list, times: int) -> str:
+    """The Definition of Ready for an alert that recurred after its holds. Pure."""
+    fp = alert_fingerprint(issue.get("description") or "")
+    return (f"{DOR_HEADING}\n\n"
+            "### Problem\n"
+            f"This alert fired again after linear-alert-triage.py held it as not executable "
+            f"as written, {times} times ({'; '.join(events)}). A held alert that keeps "
+            "firing is never closed and never worked, so the lane promotes it (ASK-7774).\n\n"
+            "### Approach\n"
+            "Find the producer named in the alert text above. Either fix the condition it "
+            "reports, or change that detector so it stops firing on something that is not a "
+            "defect. Say which one in the PR.\n\n"
+            "### Reproducer\n"
+            f"Run the producer's own check, or grep its log for the alert text. Fingerprint: "
+            f"`{fp or 'none'}`.\n\n"
+            "### Acceptance criteria\n"
+            "- [ ] The condition is fixed, or the detector no longer fires on it, with a test "
+            "that fails before the change.\n"
+            "- [ ] alert-to-linear.py does not count this fingerprint again in the 24h after "
+            "the merge.\n")
+
 
 def desc_digest(description: str) -> str:
     return hashlib.sha256((description or "").encode("utf-8")).hexdigest()[:12]
@@ -720,7 +761,7 @@ def hold_events(issue: dict, comments: list | None, standing: dict | None,
     return events
 
 
-def do_reenter(ls, issue: dict, events: list, apply: bool) -> Outcome:
+def do_reenter(ls, issue: dict, events: list, apply: bool, tail: str | None = None) -> Outcome:
     """Return a held alert to the pool. The note FIRST, and its result read: the
     note is the new baseline, and a label removed with no note would re-enter the
     same alert again tomorrow on the same event."""
@@ -735,8 +776,8 @@ def do_reenter(ls, issue: dict, events: list, apply: bool) -> Outcome:
         return Outcome(False, f"{ident}: SKIPPED (no longer a held alert)")
     res = ls.graphql(COMMENT_M, {"input": {"issueId": fresh["id"], "body":
         f"{REENTRY_MARKER}\nlinear-alert-triage.py returned this alert from "
-        f"{HELD_LABEL} to the nightly pool: {why}. The lane triages it again in this "
-        "pass, with that evidence in front of the model."}})
+        f"{HELD_LABEL} to the nightly pool: {why}. " + (tail or "The lane triages it again in this "
+        "pass, with that evidence in front of the model.")}})
     if not (((res or {}).get("commentCreate") or {}).get("success")):
         raise RuntimeError(f"{ident}: re-entry note did not post; the hold stays")
     upd = ls.graphql(UPDATE_M, {"id": ident, "input": {
@@ -755,13 +796,27 @@ def run_reentry(ls, held: list, apply: bool,
             tally["unread"] += 1
             continue
         tally["read"] += 1
-        events = hold_events(issue, read_held_comments(ls, issue["id"]),
-                             _standing_state(issue))
+        comments = read_held_comments(ls, issue["id"])
+        events = hold_events(issue, comments, _standing_state(issue))
         if events is None:
             tally["unknown"] += 1
             continue
         if not events:
             tally["stay"] += 1
+            continue
+        times = recurrence_reentries(comments)
+        if any(e.startswith(RECURRED_EVENT) for e in events) and times >= REHOLD_LIMIT:
+            try:
+                out = do_promote(ls, issue, recurring_dor(issue, events, times + 1),
+                                 f"It recurred after {times + 1} holds, so it is not held "
+                                 "again (ASK-7774).", apply)
+            except Exception as exc:  # noqa: BLE001 - one bad promotion must not stop the pass
+                print(f"  {issue['identifier']}: recurring promotion FAILED {str(exc)[:160]}",
+                      file=sys.stderr)
+                tally["failed"] += 1
+                continue
+            print(out.line + (" (recurred after its holds)" if out.wrote else ""))
+            tally["promoted" if out.wrote else ("would_promote" if not apply else "skipped")] += 1
             continue
         try:
             out = do_reenter(ls, issue, events, apply)
@@ -785,6 +840,8 @@ def _reentry_part(re_tally: Counter, n_held: int, apply: bool) -> str:
     moved = re_tally["reentered"] if apply else re_tally["would_reenter"]
     verb = "re-entered" if apply else "would re-enter"
     extra = "".join(f", {re_tally[k]} {label}" for k, label in (
+        ("promoted", "promoted on a repeat recurrence"),
+        ("would_promote", "would be promoted on a repeat recurrence"),
         ("unknown", "unreadable"), ("unread", "unread (read bound)"),
         ("failed", "failed")) if re_tally[k])
     return (f"; held: {n_held} after the pre-pass, {moved} {verb}, "
@@ -1023,6 +1080,21 @@ def _verify_hold(ls, issue_id: str, ident: str, label_id: str) -> Outcome:
                           f"{'label removed' if removed else 'LABEL REMOVAL FAILED'})")
 
 
+# THE INTAKE DIGESTS ARE NEVER TRIAGED (ASK-7774). alert-to-linear.py comments
+# over-budget alerts onto them; the lane held ASK-7162 like any alert, so every
+# digested alert landed on a ticket no script works. Same titles alert-to-linear
+# skips at its own precision read (DIGEST_TITLE, PRECISION_DIGEST_TITLE prefix);
+# test_linear_alert_triage.py pins these copies against that file.
+DIGEST_TITLES = ("Alert intake digest: alerts over the daily budget (ASK-3948)",
+                 "Low-precision detector digest: ")
+DIGEST_UNHOLD = ("it is an intake digest, which the lane never holds or triages; "
+                 "alert-to-linear.py writes to it (ASK-7774)")
+
+
+def is_digest(issue: dict) -> bool:
+    return (issue.get("title") or "").startswith(DIGEST_TITLES)
+
+
 def lane_pool(ls) -> tuple[list, list]:
     """(eligible, refused); the held alerts are lane_pools()'s third list."""
     eligible, refused, _held = lane_pools(ls)
@@ -1039,6 +1111,10 @@ def lane_pools(ls) -> tuple[list, list, list]:
     eligible, refused, held = [], [], []
     for i in fetch_open(ls, None):
         if not is_alert_ticket(i.get("description")):
+            continue
+        if is_digest(i):
+            if is_held(i):
+                held.append(i)      # released by run_triage, never re-judged
             continue
         why = promotion_refusal(i)
         if is_held(i):
@@ -1443,6 +1519,41 @@ def _why_duplicate(ls, issue: dict, kept: dict, reads: _Reads) -> tuple[str | No
             "that same message."), ""
 
 
+# RULE 3, HELD AND QUIET (ASK-7845). Rules 1 and 2 need a subject shape or a
+# twin, and a hold left only on recurrence, so a held alert whose condition
+# simply stopped had no exit at all. Measured 2026-12-21: 82 held, 4 with a
+# known shape, 0 closed a night for 4 nights, held 37 to 66; 40 of the 82 had
+# not been counted by alert-to-linear for 24h or more. Founder 2026-12-21: an
+# alert that clears on its own is not a ticket; the one that persists is work.
+# HELD ONLY: the model already judged it not executable as written. An unheld
+# alert still goes to the model, so a page that fires once while its condition
+# persists is still judged. The time is alert-to-linear's own last_at for THIS
+# ticket; with no such time nothing closes. A refire after the close files a
+# new ticket (alert-to-linear never counts on a canceled one).
+QUIET_HOURS = 24
+
+
+def _wall_now() -> float:
+    return time.time()
+
+
+def quiet_reason(issue: dict) -> str | None:
+    """Why this held alert counts as ended by silence, or None. Local reads only."""
+    if not is_held(issue):
+        return None
+    last = (_standing_state(issue) or {}).get("last_at")
+    if isinstance(last, bool) or not isinstance(last, (int, float)):
+        return None
+    hours = (_wall_now() - last) / 3600
+    if hours < QUIET_HOURS:
+        return None
+    seen = time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(last))
+    return (f"The condition stopped firing: alert-to-linear last counted this alert "
+            f"{hours:.0f}h ago ({seen}), and the nightly lane had held it as not "
+            f"executable. An alert that does not recur within {QUIET_HOURS}h is not "
+            "work (ASK-7845). If it fires again, alert-to-linear files a new ticket.")
+
+
 def _pool_key(issue: dict) -> tuple:
     return (issue.get("createdAt") or "", issue.get("identifier") or "")
 
@@ -1488,14 +1599,18 @@ def run_prepass(ls, pool: list, apply: bool, pr_state=None,
     last_examined = None
     for issue in pool[start:] + pool[:start]:
         subject, kept = alert_subject(issue), dup_of.get(issue["identifier"])
-        if not (subject or kept):
+        quiet = quiet_reason(issue)
+        if not (subject or kept or quiet):
             continue
         if tally["attempted"] >= cap:
             tally["unchecked"] += 1
             continue
         why, bucket, rule = None, "", ""
         try:
-            if subject:
+            # Quiet first: it costs no network read, so it never spends the bound.
+            if quiet:
+                why, rule = quiet, "quiet"
+            elif subject:
                 (why, bucket), rule = (_why_subjects_ended(ls, issue, subject, reads,
                                                            pr_state), subject["shape"])
             # A live subject can still be an exact duplicate of a newer ticket.
@@ -1651,6 +1766,20 @@ def run_triage(ls, limit: int, apply: bool, decider=None, pr_state=None,
     # Held alerts ride through the pre-pass with the rest (ASK-4014): an ended
     # subject or a newer duplicate closes a held alert the same way. What is left
     # held then re-enters only on an event since its hold.
+    digests = [i for i in held if is_digest(i)]
+    held = [i for i in held if not is_digest(i)]
+    # A FAILED UNHOLD IS A FAILED NIGHT (PR #1383 review, major): swallowed, the
+    # pass read clean while the digest stayed held and its alerts stayed stranded.
+    digest_failed = 0
+    for d in digests:
+        try:
+            out = do_reenter(ls, d, [DIGEST_UNHOLD], apply,
+                             tail="It is not triaged again and not held again.")
+            print(out.line)
+            digest_failed += 1 if apply and not out.wrote else 0
+        except Exception as exc:  # noqa: BLE001 - reported, the label stays for tomorrow
+            print(f"  {d['identifier']}: digest unhold FAILED {str(exc)[:160]}", file=sys.stderr)
+            digest_failed += 1
     held_ids = {i["identifier"] for i in held}
     by_age = lambda i: i.get("createdAt") or ""  # noqa: E731
     left, pre = run_prepass(ls, sorted(pool + held, key=by_age), apply, pr_state)
@@ -1719,7 +1848,36 @@ def run_triage(ls, limit: int, apply: bool, decider=None, pr_state=None,
         print(f"  HOLDS: {re_tally['failed']} re-entry(ies) failed; they stay held and "
               "are re-tested tomorrow", file=sys.stderr)
         rc = rc or 1
+    if digest_failed:
+        print(f"  DIGESTS: {digest_failed} held digest(s) not released; the next pass retries",
+              file=sys.stderr)
+        rc = rc or 1
     return rc
+
+
+def count_open(issues: list) -> tuple[Counter, int]:
+    """(open tickets per project with held alerts left out, held alerts). Pure.
+
+    Founder 2026-12-21 (ASK-7845): a count should not include alert tickets that
+    are going to close anyway. A held alert is one this lane judged not
+    executable; it re-enters on a recurrence or closes once quiet (rule 3), so it
+    is not open work. The same fetch_open/is_held the lane acts on, so the count
+    cannot drift from the lane."""
+    per, held = Counter(), 0
+    for i in issues:
+        if is_alert_ticket(i.get("description") or "") and is_held(i):
+            held += 1
+            continue
+        per[(i.get("project") or {}).get("name") or "(no project)"] += 1
+    return per, held
+
+
+def render_count(per: Counter, held: int) -> str:
+    rows = [f"{n:5d}  {p}" for p, n in sorted(per.items(), key=lambda kv: (-kv[1], kv[0]))]
+    rows.append(f"{sum(per.values()):5d}  total open")
+    rows.append(f"left out: {held} held alert(s) (they close when quiet "
+                "or re-enter on a recurrence)")
+    return "\n".join(rows)
 
 
 def write_run_evidence(line: str) -> None:
@@ -1742,7 +1900,7 @@ def write_run_evidence(line: str) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("verb", choices=["list", "promote", "close", "run"])
+    ap.add_argument("verb", choices=["list", "promote", "close", "run", "count"])
     ap.add_argument("ids", nargs="*", help="issue identifiers, e.g. ASK-1121")
     ap.add_argument("--project", help="only this project (list)")
     ap.add_argument("--dor", help="Definition of Ready body (promote)")
@@ -1781,6 +1939,11 @@ def main() -> int:
             return 2
         return run_triage(ls, a.limit, a.apply, prepass_only=a.prepass_only,
                           beat=a.heartbeat)
+
+    if a.verb == "count":
+        # Open tickets per project, held alerts on their own line (ASK-7845).
+        print(render_count(*count_open(fetch_open(ls, None))))
+        return 0
 
     if a.verb == "list":
         issues = [i for i in fetch_open(ls, a.project)
