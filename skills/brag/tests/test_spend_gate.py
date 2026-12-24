@@ -40,8 +40,41 @@ def test_voice_uses_the_same_gate():
     assert not voice.approved("- Spend approved: $1 ElevenLabs")
 
 
-def test_gen_image_refuses_without_approval(tmp_path, monkeypatch, capsys):
-    (tmp_path / "BRIEF.md").write_text("- Spend approved: not yet, OpenAI estimate is $5\n")
+@pytest.mark.parametrize("text,service", [
+    ("- Spend approved: up to $5 for OpenAI images (pending founder approval)", "OpenAI"),
+    ("- Spend approved: up to $5 for OpenAI images (awaiting founder approval)", "OpenAI"),
+    ("- Spend approved: up to $5 for OpenAI images, not yet approved", "OpenAI"),
+    ("- Spend approved: up to $5 for OpenAI images, not ElevenLabs narration", "ElevenLabs"),
+    ("- Spend approved: up to $5 for OpenAI images; ElevenLabs denied", "ElevenLabs"),
+    ("- Spend approved: up to $5 for OpenAI images, no ElevenLabs narration", "ElevenLabs"),
+    ("- Spend approved: up to $5 for OpenAI images, excluding ElevenLabs narration", "ElevenLabs"),
+    ("- Spend approved: up to $5 for OpenAI images (ElevenLabs denied)", "ElevenLabs"),
+    ("- Spend approved: up to $5 for OpenAI images (denied)", "OpenAI"),
+])
+def test_pending_and_denied_suffixes_are_not_approval(text, service):
+    assert not spend_gate.approved(text, service)
+
+
+def test_denial_of_one_service_leaves_the_other_clear():
+    text = "- Spend approved: up to $5 for OpenAI images, not ElevenLabs narration"
+    assert spend_gate.approved(text, "OpenAI")
+    assert not spend_gate.approved(text, "ElevenLabs")
+    assert voice.approved("- Spend approved: up to $5 for ElevenLabs narration, not OpenAI images")
+    assert not voice.approved(text)
+
+
+def test_pending_line_under_heading_blocks_the_whole_approval():
+    text = "## Spend approved\n\nup to $5 for OpenAI images\npending founder approval\n"
+    assert not spend_gate.approved(text, "OpenAI")
+
+
+@pytest.mark.parametrize("brief", [
+    "- Spend approved: not yet, OpenAI estimate is $5\n",
+    "- Spend approved: up to $5 for OpenAI images (pending founder approval)\n",
+    "- Spend approved: up to $5 for Kling clips, not OpenAI narration\n",
+])
+def test_gen_image_refuses_without_approval(tmp_path, monkeypatch, capsys, brief):
+    (tmp_path / "BRIEF.md").write_text(brief)
     key = tmp_path / "key"
     key.write_text("sk-image-sentinel\n")
     monkeypatch.setenv("BRAG_OPENAI_KEY_FILE", str(key))
@@ -50,6 +83,20 @@ def test_gen_image_refuses_without_approval(tmp_path, monkeypatch, capsys):
     assert rc == 2
     assert "REFUSED" in capsys.readouterr().out
     assert not (tmp_path / "out.png").exists()
+
+
+@pytest.mark.parametrize("brief", [
+    "- Spend approved: up to $5 for OpenAI images (pending founder approval)\n",
+    "- Spend approved: up to $5 for OpenAI images, not ElevenLabs narration\n",
+])
+def test_voice_refuses_pending_and_denied(tmp_path, monkeypatch, capsys, brief):
+    (tmp_path / "narration.txt").write_text("Hello there\n")
+    (tmp_path / "BRIEF.md").write_text(brief)
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "sk-voice-sentinel")
+    monkeypatch.setattr(voice, "post", lambda *a: pytest.fail("network call"))
+    rc = voice.main(["--voice-id", "v1", "--project", str(tmp_path)])
+    assert rc == 2
+    assert "REFUSED" in capsys.readouterr().out
 
 
 def test_gen_image_dry_run_needs_no_key_and_no_network(tmp_path, monkeypatch, capsys):
