@@ -1173,7 +1173,8 @@ LESSON_ENDINGS = (
     "test, and the PR body shows a one-line break of the behaviour that makes the test fail, with "
     "the failing output; (3) refused: it must not be built, so the lesson file gains "
     "prose_accepted: <date> <reason naming the ruling it conflicts with, or why no check can hold it>. "
-    "The lesson file is in q-system/lessons/ of this ticket's repo, titled with the ticket's first line"
+    "The lesson file is in q-system/lessons/ of kipi-system, or docs/lessons/ of any other repo, titled with "
+    "the ticket's first line"
 )
 
 
@@ -1547,8 +1548,8 @@ LABEL_CREATE = """mutation($input: IssueLabelCreateInput!){
 ICEBOX_LABEL = "icebox"
 PARKED_LABEL = "parked"
 # NO READY CAP (founder ruling 2026-12-21, ASK-7444, RULE-2026-12-21-NOCAPS). The
-# cap hid work; it never limited work in progress (the WIP ceiling and the lanes do
-# that). On 2026-12-21 the worker log read "63 were already iceboxed and waiting".
+# cap hid work; it never limited work in progress (memory, disk and the lanes
+# do that). On 2026-12-21 the worker log read "63 were already iceboxed and waiting".
 # icebox_plan now caps nothing and returns every iceboxed ticket to the view, so
 # icebox_apply unlabels them, bounded per tick, and nothing reaches the park close.
 # READY_CAP stays only because linear-worker.sh (owned by other lanes) still reads

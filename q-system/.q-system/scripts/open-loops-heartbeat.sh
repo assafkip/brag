@@ -65,7 +65,7 @@ FLEET_CLAUDE="${KIPI_FLEET_CLAUDE:-$HB_DIR/fleet-claude.sh}"
 # so it halts the sweep once instead of filing one failure per instance.
 door_refused() {  # door_refused <rc> <output> -> 0 when the key door refused the run
   case "$1" in 4|5) ;; *) return 1 ;; esac
-  printf '%s\n' "$2" | grep -q '^fleet_api_key: '
+  grep -q '^fleet_api_key: ' <<<"$2"
 }
 
 log_step() {  # log_step <instance-name> <completed|skipped|failed> [note]
@@ -90,7 +90,10 @@ _drop_agent_tmp() {
 }
 trap _drop_agent_tmp EXIT
 
-command -v claude >/dev/null 2>&1 || { echo "$(TS) heartbeat: no claude CLI -> skip" >> "$LOG"; exit 0; }
+command -v claude >/dev/null 2>&1 || {
+  echo "$(TS) heartbeat: no claude CLI on PATH -> FAIL (nothing advanced)" >> "$LOG"
+  exit 1
+}
 # Founder decision 2026-08-01: pin the per-instance agents' model; unpinned they
 # ride the interactive default (Fable on 2026-08-01) and burn quota unattended.
 export ANTHROPIC_MODEL="claude-opus-5"

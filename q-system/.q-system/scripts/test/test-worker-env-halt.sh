@@ -43,6 +43,9 @@ ok()  { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
 bad() { FAIL=$((FAIL+1)); printf '  FAIL %s\n     %s\n' "$1" "${2:-}"; }
 
 WORK="$(mktemp -d)"
+# The free disk of this Mac decides nothing here (ASK-7562): the worker reads a floor of 0.
+printf '{"refuse_worktree_below_gb": 0}' > "$WORK/reaper.json"
+export KIPI_WORKTREE_REAPER_CONFIG="$WORK/reaper.json"
 trap 'kill "${SRV_PID:-}" 2>/dev/null; rm -rf "$WORK"' EXIT
 
 # --- fixture Linear: three ready in-repo issues ------------------------------
@@ -968,7 +971,10 @@ grep -q 'XYZ123' "$WORK/run-e2-real.out" \
 # scripts copy refused to start any agent, which read as a killed mutant. So: the
 # committed tree, with this working tree's scripts laid over it.
 MUTROOT="$WORK/mut-e2"; mkdir -p "$MUTROOT"
-git -C "$REPO_SCRIPTS/../../.." archive HEAD | tar -x -C "$MUTROOT"
+# Through a file: under pipefail a complete `git archive | tar` can read as failed (ASK-7854).
+git -C "$REPO_SCRIPTS/../../.." archive -o "$MUTROOT.tar" HEAD
+tar -x -f "$MUTROOT.tar" -C "$MUTROOT"
+rm -- "$MUTROOT.tar"
 cp -R "$REPO_SCRIPTS/." "$MUTROOT/q-system/.q-system/scripts/"
 cp "$REPO_SCRIPTS/../terminal-states.json" "$MUTROOT/q-system/.q-system/terminal-states.json"
 MUT_E2="$MUTROOT/q-system/.q-system/scripts"

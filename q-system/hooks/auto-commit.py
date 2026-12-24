@@ -587,6 +587,68 @@ def group_files(files):
     return groups, unclassified
 
 
+def sparse_checkout_active():
+    """True when this checkout has a live sparse-checkout definition.
+
+    A sparse checkout normally marks its absent files skip-worktree, so git does
+    not report them as deleted. A routine update that rebuilds the index with
+    `read-tree HEAD` drops those bits; the pattern file and core.sparseCheckout
+    are then the only remaining record that the missing files are hidden, not
+    deleted.
+    """
+    patterns = run(["git", "rev-parse", "--git-path", "info/sparse-checkout"])
+    if patterns.returncode != 0 or not patterns.stdout.strip():
+        return False
+    path = patterns.stdout.strip()
+    if not os.path.isabs(path):
+        path = os.path.join(PROJ_DIR, path)
+    if not os.path.isfile(path):
+        return False
+    enabled = run(["git", "config", "--bool", "core.sparseCheckout"])
+    return enabled.returncode == 0 and enabled.stdout.strip().lower() == "true"
+
+
+def hold_sparse_deletions(groups):
+    """Drop absent paths from the commit groups while sparse checkout is live.
+
+    Once the index has lost its skip-worktree bits, only the sparse rules still tell a
+    hidden file from a deleted one. An absent path the rules keep on disk was deleted, so
+    it goes on to the checks every deletion gets (ASK-1515). Any other absent path stays at
+    HEAD and the run says so. Real edits beside those paths still commit. A git without
+    check-rules names nothing, so every absent path is held.
+    """
+    if not sparse_checkout_active():
+        return groups, []
+    absent = {p for paths in groups.values() for p in paths
+              if not os.path.lexists(os.path.join(PROJ_DIR, p))}
+    deleted = set(run(["git", "sparse-checkout", "check-rules", "-z"],
+                      input="\0".join(absent)).stdout.split("\0")) if absent else set()
+    held = []
+    for key in list(groups):
+        kept = []
+        for path in groups[key]:
+            if path in deleted or path not in absent:
+                kept.append(path)
+            else:
+                held.append(path)
+        if kept:
+            groups[key] = kept
+        else:
+            del groups[key]
+    return groups, sorted(held)
+
+
+def report_sparse_held(held):
+    if not held:
+        return
+    print(f"auto-commit: sparse checkout hides {len(held)} tracked path(s); "
+          "their absence is not a deletion, so none are committed:")
+    for path in held[:20]:
+        print(f"  - {path}")
+    if len(held) > 20:
+        print(f"  - ... and {len(held) - 20} more")
+
+
 def report_skipped(unclassified):
     """Say out loud what was left uncommitted, and why.
 
@@ -703,7 +765,10 @@ def commit_group(commit_type, message, files):
         report_commit_refusal(f"{commit_type}: {message}", files,
                               "could not read the index before staging", "", True)
         return False
-    r = run(["git", "add", "--"] + files)
+    # In a lean tree (lean-tree.sh) git refuses the whole group when one file
+    # sits on a hidden path, so the turn's visible work was not committed either
+    # (PR 1524, second seat). In a full tree the flag changes nothing.
+    r = run(["git", "add", "--sparse", "--"] + files)
     if r.returncode != 0:
         restored, err = restore_index(files, before)
         report_commit_refusal(f"{commit_type}: {message}", files,
@@ -1529,9 +1594,10 @@ def preserve_paused_turn():
     session that died mid-merge lost the whole turn with nothing to recover from.
     Committing is not an option (cole-gtm 9e563be swept conflict markers into a
     commit), and `git stash` rewrites the working tree. This uses plumbing on a
-    THROWAWAY index: read-tree HEAD, add -A, write-tree, commit-tree with NO parent,
-    update-ref. HEAD, the real index, MERGE_HEAD and the working tree are
-    never written. Non-fatal and bounded. Returns (ref, sha), or (None, reason).
+    THROWAWAY index: a copy of the tree's own index (or read-tree HEAD when there is
+    none), add -A --sparse, write-tree, commit-tree with NO parent, update-ref.
+    HEAD, the real index, MERGE_HEAD and the working tree are never written.
+    Non-fatal and bounded. Returns (ref, sha), or (None, reason).
 
     REVIEW round 2 (PR #1069): the snapshot has NO parent. With HEAD as parent,
     `for-each-ref --contains HEAD` named this ref for the worktree after the merge
@@ -1555,22 +1621,34 @@ def preserve_paused_turn():
         head = run(["git", "rev-parse", "--verify", "HEAD"])
         if head.returncode != 0:
             return None, "no HEAD"
+        gd = run(["git", "rev-parse", "--absolute-git-dir"])
+        git_dir = gd.stdout.strip()
         with tempfile.TemporaryDirectory() as tmp:
             # The throwaway index is scoped to these child processes through env=,
             # not by mutating this process's environment. (PR #1066: CI failed on the
             # literal "-p" in the commit-tree argv, which test-subscription-only.sh
             # reads as `claude -p`. The argv now has no parent flag at all, so the
             # literal is gone; a test pins that.)
-            env = dict(os.environ, GIT_INDEX_FILE=os.path.join(tmp, "index"))
-            for cmd in (["git", "read-tree", "HEAD"], ["git", "add", "-A"]):
+            idx = os.path.join(tmp, "index")
+            env = dict(os.environ, GIT_INDEX_FILE=idx)
+            # A copy of the tree's own index keeps the skip-worktree bits, so a hidden
+            # file that is not on disk stays as it is in HEAD and is not recorded as
+            # deleted; --sparse takes edits and new files on hidden paths. Same as
+            # worktree-reaper.py _snapshot_attempt (ASK-7790, rca-snapshot-assumes-full-tree-2026-12-23).
+            real_index = os.path.join(git_dir, "index") if gd.returncode == 0 and git_dir else ""
+            if real_index and os.path.exists(real_index):
+                shutil.copyfile(real_index, idx)
+                cmds = (["git", "add", "-A", "--sparse"],)
+            else:
+                cmds = (["git", "read-tree", "HEAD"], ["git", "add", "-A", "--sparse"])
+            for cmd in cmds:
                 step = run(cmd, env=env, timeout=60)
                 if step.returncode != 0:
                     return None, f"git {cmd[1]} failed: {(step.stderr or '').strip()[:200]}"
             tree = run(["git", "write-tree"], env=env, timeout=60)
             if tree.returncode != 0:
                 return None, f"git write-tree failed: {(tree.stderr or '').strip()[:200]}"
-            gd = run(["git", "rev-parse", "--absolute-git-dir"])
-            wt = hashlib.sha1((gd.stdout.strip() or PROJ_DIR).encode()).hexdigest()[:10]
+            wt = hashlib.sha1((git_dir or PROJ_DIR).encode()).hexdigest()[:10]
             # Same tree as this worktree's newest snapshot: reuse it, write nothing.
             newest = run(["git", "for-each-ref", "--sort=-refname", "--count=1",
                           "--format=%(refname) %(objectname) %(tree)", f"{RECOVERY_REF_BASE}/{wt}/"])
@@ -1701,6 +1779,8 @@ def _commit_main():
         return
 
     groups, unclassified = group_files(files)
+    groups, sparse_held = hold_sparse_deletions(groups)
+    report_sparse_held(sparse_held)
     # SHRINK CHECK BEFORE THE HOLD (PR #879 review, major). The hold empties the groups
     # on the skeleton's main, and the shrink detector reads the groups, so a 198-line
     # deletion of decisions.md there went unpaged. A held file is still at risk: the

@@ -51,7 +51,12 @@ PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
 bad() { FAIL=$((FAIL+1)); printf '  FAIL %s\n     %s\n' "$1" "${2:-}"; }
 
-run() { bash "$B/$1.sh" 2>&1 | grep -v 'Terminated'; }
+# KIPI_TARGET_REPO outranks KIPI_SKEL in the worker, and kipi-dispatch and
+# converge export it into every fleet build. A build that ran this suite passed
+# it to repro-codex-mute, and the worker cut sana/ask-813 as a worktree of the
+# real kipi-system inside a temp folder (2026-12-22). Each repro names its own
+# fixture repo through KIPI_SKEL, so the inherited value is dropped here.
+run() { env -u KIPI_TARGET_REPO bash "$B/$1.sh" 2>&1 | grep -v 'Terminated'; }
 
 echo "== one outage, one Linear comment"
 OUT="$(run repro-comment-spam2)"
@@ -342,6 +347,23 @@ else
   bad "a fresh epochless claim is not taken over" "held=$FH may-page=$FP"
 fi
 
+echo "== one ticket's failure holds that ticket only (ASK-3817)"
+# 2026-12-23: ASK-7570's failed second run claimed the outage for the machine, and ASK-7200,
+# ASK-6833 and ASK-6825 were skipped on an old note although nothing had failed for them.
+OWN="$(mktemp -d)"
+held() { ( . "$LIB"; unset ISSUE issue; [ "$1" = ISSUE ] && ISSUE="$2" || issue="$2"; env_alert_held "$OWN" 86400 ) && echo held || echo free; }
+( . "$LIB"; ISSUE=ASK-7570; env_alert_claim "$OWN" 86400 )
+( . "$LIB"; ISSUE=ASK-7825; env_alert_claim "$OWN" 86400 )
+H="$(held ISSUE ASK-7570) $(held ISSUE ASK-7825) $(held ISSUE ASK-7200) $(held issue ASK-6833)"
+if [ "$H" = "held held free free" ]; then
+  ok "a claim holds the two tickets whose own runs failed, and no other ticket"
+else
+  bad "a claim holds only the tickets that failed" "7570 7825 7200 6833 = $H, want held held free free"
+fi
+age_dir "$OWN/asked-by/ASK-7570" 3700
+[ "$(held ISSUE ASK-7570)" = free ] && ok "an hour later the failed ticket runs again" \
+  || bad "the ticket's own hold ends after an hour" "still held"
+
 echo "== round 11: a stale Codex note, a quoted 529, a takeover that nests"
 # Minor: a note from an outage that ended held the issue through a later,
 # unrelated Codex outage.
@@ -353,8 +375,8 @@ else
   bad "a stale Codex note is dropped" "sana-runs=${N:-?} (1 = held by an old outage's note)"
 fi
 # PR #421 round 14, minor: the hold wrote the ledger above the dry-run gate.
-if printf '%s\n' "$OUT" | grep -q '^=== dry run under a live claim wrote env_halt: no' \
-   && printf '%s\n' "$OUT" | grep -q '^=== dry run with no claim cleared the note: no'; then
+if grep -q '^=== dry run under a live claim wrote env_halt: no' <<<"$OUT" \
+   && grep -q '^=== dry run with no claim cleared the note: no' <<<"$OUT"; then
   ok "a dry run neither records env_halt for a held issue nor clears a stale note"
 else
   # Evidence on the FAIL line itself (ASK-6627): this went red once in validate on
@@ -513,7 +535,7 @@ else
 fi
 # PR #425 review, minor: the shipped default command had no coverage.
 if [ "$(row default)" = "default opus-calls=1 continued=1 parked=0 held=0 note-names-opus=1" ] \
-   && printf '%s\n' "$OUT" | grep -q '^default-argv: -p --model claude-opus-5 '; then
+   && grep -q '^default-argv: -p --model claude-opus-5 ' <<<"$OUT"; then
   ok "the default stand-in command is claude -p --model claude-opus-5, and it runs"
 else
   bad "the default stand-in command runs" "$(row default) | $(printf '%s\n' "$OUT" | grep '^default-argv')"

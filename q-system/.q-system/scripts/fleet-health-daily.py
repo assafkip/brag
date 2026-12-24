@@ -58,11 +58,14 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shlex
 import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
 import sys
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -136,6 +139,7 @@ STATE = Path.home() / ".config" / "kipi" / "fleet-health-state.json"
 # project later; today one project keeps the board readable.
 HEALTH_PROJECT = "kipi-system"
 TEAM_KEY = "ASK"
+ISSUE_PRIORITY = "query($id: String!) { issue(id: $id) { priority } }"
 
 
 def _now() -> str:
@@ -2163,6 +2167,50 @@ def plist_drift_findings(template_dir=None, launch_agents=None, render=None) -> 
     return out
 
 
+# Jobs this machine's fleet owns whose plist has no template here. Client families are
+# private names and com.chief.* sets the key in its own templates on purpose, per job.
+_CLAMP_PREFIXES = ("com.kipi.", "io.askconsulting.")
+
+
+def clamped_job_findings(launch_agents=None, templates=None) -> list:
+    """ONE finding naming every installed job with no ProcessType and no template (ASK-7444).
+
+    launchd throttles a job with no ProcessType: 0.056 of a core against 0.929 with
+    Interactive, measured 2026-12-23. install-plist.sh writes the key into every render,
+    so a TEMPLATED job without it is ordinary drift and heals. A job with no template is
+    invisible to that compare, which is how both disk-janitor jobs ran throttled while
+    this check read clean. A job that names ANY type made a choice and is not reported.
+    """
+    agents = Path(launch_agents) if launch_agents else LAUNCH_AGENTS
+    known = {Path(t).stem for t in (committed_plist_templates() if templates is None else templates)}
+    if not known:  # an empty list would make every job read as having no template
+        return [{"subject": "jobs-without-process-type",
+                 "title": "UNKNOWN: installed jobs not checked for ProcessType, no committed template was found",
+                 "body": f"No `com.kipi.*.plist` template under `{STATE_ROOT}`, so nothing was compared. "
+                         "That is UNKNOWN, not clean."}]
+    clamped = []
+    for path in sorted(agents.glob("*.plist")):
+        if not path.stem.startswith(_CLAMP_PREFIXES) or path.stem in known:
+            continue
+        try:
+            if "ProcessType" not in plist_pairs(path.read_bytes()):
+                clamped.append(path.stem)
+        except (OSError, ValueError):
+            clamped.append(f"{path.stem} (plist unreadable, so not checked)")
+    if not clamped:
+        return []
+    return [{
+        "subject": "jobs-without-process-type",
+        "title": f"{len(clamped)} installed job(s) run throttled: no ProcessType and no template here",
+        "body": ("launchd gives a job with no `ProcessType` about a tenth of a core or less when the "
+                 "machine is busy, and everything the job starts inherits it.\n\n"
+                 + "\n".join(f"- `{c}`" for c in clamped)
+                 + "\n\n## Action\nSet `ProcessType` to `Interactive` in the repo that installs the job, "
+                   "then reinstall it there. A job no repo owns needs a committed template first: "
+                   "`install-plist.sh` writes the key into every render."),
+    }]
+
+
 def committed_plist_templates(repo_root=None) -> list:
     """Every committed `com.kipi.*.plist` template, as paths, from `git ls-files`.
 
@@ -2468,11 +2516,11 @@ def detect_plist_drift(_ctx) -> list:
             ),
         }]
     if not HEAL_APPLY:
-        return plist_drift_findings()
+        return plist_drift_findings() + clamped_job_findings()
     remaining, healed = heal_plist_drift(plist_drift_findings())
     for label in healed:
         print(f"plist-drift: {label} re-rendered from its template and reloaded (ASK-4022)", file=sys.stderr)
-    return remaining
+    return remaining + clamped_job_findings()
 
 
 GATES_RED_LABEL = "gates-red"
@@ -2505,6 +2553,44 @@ def _find_gh(gh_dirs=None):
     return shutil.which("gh", path=os.pathsep.join(d for d in dirs if d))
 
 
+def _gates_red_ready(issue: dict) -> str:
+    """The Definition of Ready for one red nightly check, built from the filer's markers.
+
+    WHY (ASK-7886). linear-worker.sh ready() refuses a ticket with no Definition of
+    Ready, and its queue sorts "No priority" last. ASK-7164 carried a red for 5 nights
+    unpicked, while the same red filed by hand as Urgent was fixed the same day.
+    Only the group marker, known step names and test paths are read, never the issue's
+    prose: the repo is public and this text becomes a work order."""
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location("gates_red_filer", HERE / "gates-red-filer.py")
+    filer = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(filer)
+    body = issue.get("body") or ""
+    group = filer.GROUP_RE.search(body)
+    step = group.group(1) if group else ""
+    paths = sorted(set(re.findall(
+        r"^- `[a-z -]+: ([\w./-]+\.(?:py|sh))` <!-- gates-red-finding", body, re.M)))
+    if step == filer.CAPABILITY_STEP:
+        command, script = f"python3 {filer.GATE} --repo-root .", filer.GATE
+    elif step in filer.STEP_PROBES:
+        argv = filer.STEP_PROBES[step][0]
+        command, script = " ".join(argv), next(a for a in argv[1:] if "/" in a or a.endswith(".py"))
+        if paths and step in filer.PYTEST_FILE_STEPS:
+            command = f"pytest {' '.join(paths)} -q"
+    else:
+        step, command, script = "the failed step", "", ".github/workflows/gates.yml"
+    since = f" Red since `{group.group(2)[:12]}`, as the filer named it." if group else ""
+    files = ", ".join(f"`{p}`" for p in paths or [script])
+    return ("## Definition of Ready\n\n"
+            f"- **Outcome:** the nightly check `{step}` passes on main.{since}\n"
+            f"- **Files:** {files}, and the code its failing lines name\n"
+            f"- **Check:** {f'`{command}` exits 0. ' if command else ''}The failing lines: "
+            "`gh run view <newest red gates.yml run> --log-failed`. After the merge, "
+            "`gh workflow run gates.yml`, and that check is green.\n"
+            "- **Blast radius:** main's own checks\n"
+            "- **Not doing:** skipping, allowlisting or loosening the check")
+
+
 def gates_red_findings(repo_root=None, run=None, gh_dirs=None) -> list:
     """Every OPEN `gates-red` GitHub issue, as one finding each (ASK-2262).
 
@@ -2531,7 +2617,7 @@ def gates_red_findings(repo_root=None, run=None, gh_dirs=None) -> list:
                                 + ", ".join(gh_dirs if gh_dirs is not None else GH_DIRS))
     try:
         proc = run([gh, "issue", "list", "--label", GATES_RED_LABEL, "--state", "open",
-                    "--limit", "50", "--json", "number,title,url,updatedAt"],
+                    "--limit", "50", "--json", "number,title,url,updatedAt,body"],
                    capture_output=True, text=True, timeout=60, cwd=str(root))
     except (OSError, subprocess.SubprocessError) as exc:
         return _gates_red_blind(exc.__class__.__name__)
@@ -2548,8 +2634,9 @@ def gates_red_findings(repo_root=None, run=None, gh_dirs=None) -> list:
         "body": (f"{i.get('url', '')}\n\nOpened by the `report-red` job in "
                  f"`.github/workflows/gates.yml` (last update {i.get('updatedAt', '?')}). "
                  "Each further red run comments on that issue, and the next green run "
-                 "closes it (`report-green`), after which this finding stops.\n\n## Action\n"
-                 "Open the linked run and fix the failing step."),
+                 "closes it (`report-green`), after which this finding stops.\n\n"
+                 + _gates_red_ready(i)),
+        "priority": 1,
     } for i in issues]
 
 
@@ -3405,7 +3492,189 @@ def detect_job_effect(_ctx) -> list:
     return job_effect_findings()
 
 
+def detect_useless_lines(_ctx) -> list:
+    """A script that keeps raising lines the ticket doors refuse (ASK-7789). The body
+    repeats those lines' fixed words: both doors were about to put the same text in
+    Linear, so nothing new leaves this machine."""
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location("useless_tickets", HERE / "useless_tickets.py")
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    if _under_test() and not (os.environ.get(mod.LEDGER_ENV) and os.environ.get(mod.NOISE_ENV)):
+        return []  # test-fleet-health-daily.py runs every detector; this one writes its ledger
+    mod.ingest()
+    return mod.findings()
+
+
+def _pytest_python(first: str = "") -> str:
+    """An interpreter with pytest: launchd's own python3 may have none. `first` is a repo's own."""
+    for c in (first, os.environ.get("KIPI_VERIFY_PYTHON"), sys.executable, "/opt/homebrew/bin/python3",
+              "/usr/local/bin/python3"):
+        if c and os.access(c, os.X_OK) and subprocess.run(
+                [c, "-c", "import pytest"], capture_output=True, timeout=60).returncode == 0:
+            return c
+    raise RuntimeError("no python3 with pytest, so the outside_state tests did not run")
+
+
+OUTSIDE_STATE_FILE_LIMIT = 1800  # one consulting file reads every repo here: over 600 s at load 100 (2026-12-23)
+
+
+def _junit_counts(xml: Path, rel: str) -> dict:
+    """{"ran": n, "red": [...], "skipped": [...]} from pytest's own report of one file."""
+    got = {"ran": 0, "red": [], "skipped": []}
+    for case in ET.parse(xml).getroot().iter("testcase"):
+        cls = [c for c in (case.get("classname") or "").split(".") if c.startswith("Test")]
+        name = "::".join([rel, *cls, case.get("name") or "?"])
+        skip = case.find("skipped")
+        if skip is not None and skip.get("type") != "pytest.xfail":
+            got["skipped"].append(f"{name}: {(skip.get('message') or 'no reason')[:120]}")
+            continue
+        got["ran"] += 1
+        if case.find("failure") is not None or case.find("error") is not None:
+            got["red"].append(name)
+    return got
+
+
+def _board_project(name: str) -> str:
+    """The Linear project whose checkout holds this repo: the worker builds a ticket there."""
+    named = RUN_TREES.get(name, ("", "", ""))[2]
+    if named:
+        return named
+    spec = importlib.util.spec_from_file_location("linear_registry", HERE / "linear_registry.py")
+    linear_registry = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(linear_registry)
+    reg = Path(os.environ.get("KIPI_INSTANCE_REGISTRY") or STATE_ROOT / "instance-registry.json")
+    rows = json.loads(reg.read_text(encoding="utf-8")).get("instances", []) if reg.is_file() else []
+    return next((linear_registry.linear_project(r) for r in rows if r.get("name") == name), "")
+
+
+# Where these tests run when a repo's registered checkout is not the one that follows main. The
+# working checkout of consulting was 153 commits behind on 2026-12-23 and had none of the marks, so
+# its Mac-only tests would have run nowhere under a clean report (ASK-7719). Both trees below are moved
+# to main by their owners (consulting-run in checkout-follow.json; chief's own deploy) and hold or link
+# the live data. Chief's runtime venv has no pytest. Chief is in no registry row either, so its board
+# project is named here: without one its ticket sat on this repo's board, and the dispatcher would
+# have sent the worker to this checkout, where chief's tests are not (review of #1571).
+RUN_TREES = {  # name: (checkout, python, board project; "" = the registry row says)
+    "ASK_AI_consultant": ("~/projects/_runners/ask-content-engine", "", ""),
+    "chief": ("~/.local/state/chief/runtime/chief", "~/projects/chief/.venv/bin/python3", "Chief"),
+}
+
+
+def _outside_state_trees() -> list:
+    """(name, path) for this tree, every registered instance checked out here, and RUN_TREES."""
+    reg = Path(os.environ.get("KIPI_INSTANCE_REGISTRY") or STATE_ROOT / "instance-registry.json")
+    rows = json.loads(reg.read_text(encoding="utf-8")).get("instances", [])
+    trees = {"kipi-system": REPO_ROOT}
+    trees.update((r["name"], Path(r["path"])) for r in rows if (Path(r["path"]) / ".git").exists())
+    # resolved once: consulting's path is a link that moves to a new build while tests run
+    trees.update((n, Path(p).expanduser().resolve()) for n, (p, _, _) in RUN_TREES.items())
+    return list(trees.items())
+
+
+def outside_state_findings(trees, timeout: int = OUTSIDE_STATE_FILE_LIMIT) -> list:
+    """Run every test no gate of its repo runs in full, one finding per tree with a red one (ASK-7814).
+
+    These tests grade something no commit in their repo can change (another repo's checkout,
+    a file in another project). At the commit door one red test refused every finished build
+    that selected it, so verify.sh skips the marker there. This is where they still run: once
+    a day, one issue, instead of a refusal per commit. So do the tests GitHub cannot run, whose
+    mark the tree's .tests-on-github names: a commit runs only the ones it selects (ASK-7719).
+    A test that skips here ran nowhere, so it is named like a red one, and the run prints how
+    many ran. One file that cannot finish costs the others nothing (test_code_scars.py ended the
+    whole run on 2026-12-23) and is named in its own tree's finding: another tree's red ticket
+    once hid it (review of #1571)."""
+    findings = []
+    for name, tree in trees:
+        if not (tree / ".git").exists():
+            findings.append({
+                "subject": f"outside-state-{slug(name)}",
+                "title": f"{name}: its daily tests did not run, the checkout is gone",
+                # No project: the repair is in this repo, or a folder that has to come back.
+                "linear": {"priority": 2, "labels": ["owner:sana"]},
+                "body": f"No git checkout at `{tree}`, so no Mac-only test of {name} ran.\n\n"
+                        "## Definition of Ready\nPut the checkout back, or name the new one in RUN_TREES of "
+                        "`q-system/.q-system/scripts/fleet-health-daily.py`.\n\nDone when: the next daily run "
+                        f"prints how many tests of {name} ran."})
+            continue
+        python = _pytest_python(os.path.expanduser(RUN_TREES.get(name, ("", "", ""))[1]))
+        rows = tree / ".tests-on-github"
+        marks = {f[2] for f in (l.split("#", 1)[0].split() for l in rows.read_text(encoding="utf-8").splitlines())
+                 if len(f) == 3} if rows.is_file() else set()
+        got = subprocess.run(["git", "-C", str(tree), "grep", "-l", "-E",
+                              "|".join([r"^ *@pytest\.mark\.outside_state"]
+                                       + [r"^[^\"'#]*pytest\.mark\." + m for m in sorted(marks)]),
+                              "--", "*.py"], capture_output=True, text=True, timeout=60)
+        if got.returncode > 1:
+            raise RuntimeError(f"{name}: git grep failed: {got.stderr.strip()[-200:]}")
+        manifest = tree / ".verify-suites"
+        suites = [l.strip() for l in manifest.read_text(encoding="utf-8").splitlines()
+                  if l.strip() and not l.lstrip().startswith("#")] if manifest.is_file() else []
+        ran, red, skipped, unfinished = 0, [], [], []
+        for rel in got.stdout.splitlines():
+            # The deepest suite holding it: pytest runs FROM there, as verify.sh does.
+            suite = max((s for s in suites if rel.startswith(s.rstrip("/") + "/")), key=len, default=".")
+            with tempfile.TemporaryDirectory() as tmp:
+                xml = Path(tmp) / "report.xml"
+                try:
+                    r = subprocess.run([python, "-m", "pytest", "-q", "--no-header", "-p",
+                                        "no:cacheprovider", f"--junitxml={xml}", "-m",
+                                        " or ".join(["outside_state", *sorted(marks)]), str(tree / rel)],
+                                       cwd=tree / suite, capture_output=True, text=True, timeout=timeout,
+                                       # live bots run from these trees: no bytecode left in them
+                                       # chief loads its plugin as tests.chief_isolation, from the root
+                                       env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH":
+                                            os.pathsep.join(filter(None, [str(tree), os.environ.get("PYTHONPATH")]))})
+                except subprocess.TimeoutExpired:
+                    unfinished.append(f"{rel} still ran after {timeout} s")
+                    continue
+                # 5: the mark is quoted in a test's fixture text only. No report: the first real run over
+                # chief (2026-12-23) had one file that exited without writing it, and lost every count.
+                if r.returncode not in (0, 1, 5) or not xml.is_file():
+                    unfinished.append(f"{rel} exit {r.returncode}: {(r.stdout + r.stderr).strip()[-300:]}")
+                    continue
+                one = _junit_counts(xml, rel)
+            ran += one["ran"]
+            red += one["red"]
+            skipped += one["skipped"]
+        print(f"  outside-state {name}: {ran} ran, {len(red)} red, {len(skipped)} skipped, "
+              f"{len(unfinished)} file(s) did not finish")
+        if red or skipped or unfinished:
+            project = _board_project(name)
+            findings.append({
+                "subject": f"outside-state-{slug(name)}",
+                "title": f"{name}: a daily check on state outside the repo is red",
+                "linear": {"priority": 2, "labels": ["owner:sana"], **({"project": project} if project else {})},
+                "body": (f"These tests in {name} are marked `outside_state` (no commit there can change what "
+                         "they grade) or as tests GitHub cannot run, so they all run here once a day.\n\n"
+                         f"This run: {ran} ran, {len(red)} red, {len(skipped)} skipped, {len(unfinished)} "
+                         "file(s) did not finish.\n\n"
+                         + "\n".join([f"- red: `{t}`" for t in sorted(red)]
+                                     + [f"- skipped, so it ran nowhere: `{t}`" for t in sorted(skipped)]
+                                     + [f"- did not finish: `{u}`" for u in unfinished])
+                         + "\n\n## Definition of Ready\nRun `python3 -m pytest <file>` from the suite directory. "
+                         "A red test's failure message names what drifted: fix that thing, not the test. A "
+                         "skipped test names what is missing: put it back, or take the test out with the commit "
+                         "that removed the code it graded.\n\nDone when: the same command passes on this Mac "
+                         "with no skip."),
+            })
+    return findings
+
+
+def detect_outside_state(_ctx) -> list:
+    if _under_test():
+        return []  # test-fleet-health-daily.py runs every detector; this one would run live suites
+    return outside_state_findings(_outside_state_trees())
+
+
 DETECTORS = [
+    {
+        "id": "outside-state",
+        "description": "a test that grades state outside its repo, or that GitHub cannot run, is red",
+        "detect": detect_outside_state,
+        "action": "file_issue",
+        "lesson": "check-blocking-preconditions-before-spending-a-run-and-give-",
+    },
     {
         "id": "gates-red",
         "description": "an open gates-red GitHub issue: the nightly gates.yml run went red",
@@ -3534,6 +3803,13 @@ DETECTORS = [
         "id": "job-effect-red",
         "description": "a scheduled job exited 0 but did nothing, or far less than it planned, two runs in a row, or stopped writing its receipt (ASK-7791)",
         "detect": detect_job_effect,
+        "action": "file_issue",
+        "lesson": "an-output-nobody-reads-is-the-same-as-no-output",
+    },
+    {
+        "id": "useless-lines",
+        "description": "one script raised 10 or more lines in 7 days that no builder can fix, and still does (ASK-7789)",
+        "detect": detect_useless_lines,
         "action": "file_issue",
         "lesson": "an-output-nobody-reads-is-the-same-as-no-output",
     },
@@ -3895,7 +4171,7 @@ def file_findings(findings: list, apply: bool, filer: str = "fleet-health-daily.
                 _create_one(ls, f, apply, team_id, project, filer)
                 result["relisted"] += 1
                 continue
-            result[_refresh_one(ls, f, apply, tracked, team_id, filer)] += 1
+            result[_refresh_one(ls, f, apply, tracked, team_id, filer, unmoved=key in remote_keys)] += 1
         except Exception as exc:  # noqa: BLE001 - one finding's failure is not the run's
             print(f"  filing {key} FAILED: {exc}", file=sys.stderr)
             result["errors"] += 1
@@ -3922,6 +4198,21 @@ def _tracked_issue(ls, key: str, remote_keys: dict, ledger: dict) -> dict:
     return ls.fetch_issue(linear_id) or {}
 
 
+def _routing(ls, finding: dict, team_id: str, label_field: str) -> dict:
+    """The priority, labels and project a finding asks for, as Linear input; {} when it asks for none."""
+    want, out = finding.get("linear") or {}, {}
+    if want.get("priority"):
+        out["priority"] = want["priority"]
+    if want.get("labels"):
+        nodes = (((ls.graphql(ls.TEAM_LABELS, {"t": team_id}).get("team") or {}).get("labels") or {})
+                 .get("nodes") or [])
+        out[label_field] = [n["id"] for n in nodes if n["name"] in want["labels"]]
+    project = ls.fetch_remote_state(TEAM_KEY, want["project"])[1] if want.get("project") else None
+    if project:
+        out["projectId"] = project["id"]
+    return out
+
+
 def _create_one(ls, finding: dict, apply: bool, team_id: str, project,
                 filer: str) -> str:
     """File ONE new issue. Returns the outcome bucket. Raises on a Linear failure."""
@@ -3936,8 +4227,13 @@ def _create_one(ls, finding: dict, apply: bool, team_id: str, project,
         payload["title"], payload["description"], defect=True,
         check_hint="fleet-health-daily.py re-runs this finding's check and closes the ticket "
                    "when it no longer fires.")
+    # A finding the worker must take says so itself: linear-route.py never labels this filer's
+    # tickets (ASK-1887), and seven red nights sat unread for want of a priority (ASK-7719).
     if project:
         payload["projectId"] = project["id"]
+    if finding.get("priority"):
+        payload["priority"] = finding["priority"]
+    payload.update(_routing(ls, finding, team_id, "labelIds"))
     data = ls.graphql(ls.ISSUE_CREATE, {"input": payload})
     # linear-filer-lint-skip: AUTOMATED and currently unmarked. A nightly launchd
     # detector sweep files one issue per finding, so this SHOULD attach
@@ -3960,7 +4256,7 @@ def _create_one(ls, finding: dict, apply: bool, team_id: str, project,
 
 
 def _refresh_one(ls, finding: dict, apply: bool, tracked: dict, team_id: str,
-                 filer: str) -> str:
+                 filer: str, unmoved: bool = False) -> str:
     """Rewrite / reopen ONE tracked issue. Returns the outcome bucket.
 
     Raises on a Linear failure: the CALLER decides what one finding's failure
@@ -4026,6 +4322,15 @@ def _refresh_one(ls, finding: dict, apply: bool, tracked: dict, team_id: str,
                                          operator_tail(tracked.get("description")),
                                          filer=filer),
     }
+    # A ticket filed before its finding asked for routing gets it here: the live one had sat
+    # unread for seven nights (review of #1571). Only what is missing: a priority somebody set
+    # stays, and so does the project of a ticket that was moved out of the health project.
+    route = _routing(ls, finding, tracked.get("team_id") or team_id, "addedLabelIds")
+    if route.get("priority") and (ls.graphql(ISSUE_PRIORITY, {"id": tracked["linear_id"]}).get("issue") or {}).get("priority"):
+        del route["priority"]
+    if not unmoved:
+        route.pop("projectId", None)
+    update.update(route)
     reopening = False
     if closed:
         # The issue's OWN team, falling back to the team this lookup started
@@ -4035,6 +4340,8 @@ def _refresh_one(ls, finding: dict, apply: bool, tracked: dict, team_id: str,
         if state_id:
             update["stateId"] = state_id
             reopening = True
+            if finding.get("priority"):  # on reopen only: an open ticket's priority is the operator's
+                update["priority"] = finding["priority"]
         elif not body_stale:
             # No reopenable state and a current body: nothing useful to send.
             # Counting a daily no-op rewrite as progress would be the same false

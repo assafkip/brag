@@ -173,6 +173,19 @@ if [ -z "${KIPI_TARGET_REPO:-}" ]; then
   fi
 fi
 TARGET_REPO="${KIPI_TARGET_REPO:-$SKEL}"
+# THE TREE SCOPES THE PR LOOKUP, NEVER THE WORKER'S IDENTITY (PR #1533 review
+# round 1, major). A linked worktree is not a checkout the registry names:
+# exporting it as KIPI_TARGET_REPO made the worker derive its Linear project from
+# the worktree basename ("ask-aaa"), so every round on an existing tree paged
+# MISCONFIG and exited 9. Converge keeps TARGET_REPO on the tree for its own gh
+# and worktree calls, because the tree's origin is the repo the PR lives in. The
+# worker inherits the ORIGINAL carrier instead: the dispatched checkout, or the
+# checkout-for answer above.
+ISSUE_TREE="$STATE_DIR/worktrees/$(echo "$ISSUE" | tr 'A-Z' 'a-z')"
+if [ -d "$ISSUE_TREE" ] \
+   && git -C "$ISSUE_TREE" rev-parse --verify -q "refs/heads/$BRANCH" >/dev/null 2>&1; then
+  TARGET_REPO="$ISSUE_TREE"
+fi
 TARGET_SLUG="$(slug_for_repo "$TARGET_REPO" "${KIPI_SLUG_REGISTRY:-$SKEL/instance-registry.json}")"
 KIPI_GH_REPO_ARGS="$(gh_repo_args "$TARGET_SLUG")"
 export KIPI_GH_REPO_ARGS
@@ -661,7 +674,7 @@ receipt_commit() {
 # changed hands in between is left alone.
 #
 # RESIDUAL, named rather than papered over: that re-read is a narrow TOCTOU
-# window, and pid reuse can make a corpse look live. Both degrade in the SAFE
+# window, and a start time that cannot be read leaves a corpse standing. Both degrade in the SAFE
 # direction -- either a second run enters (which is where this PR started, and
 # receipt_append's dedup plus origin confirmation make that idempotent), or this
 # run writes no receipt and says so. Neither can delete a live run's lock, which
@@ -672,6 +685,13 @@ receipt_commit() {
 RECEIPT_LOCK_TRIES="${KIPI_RECEIPT_LOCK_TRIES:-100}"
 RECEIPT_LOCK_HELD=""
 RECEIPT_LOCK_TOKEN=""
+
+# A number given out again is no owner either: it started after the lock was written
+# (ASK-7562). Asked once per take, on the first try; without an answer the lock stands.
+receipt_owner_gone() {  # receipt_owner_gone <pid> <lock> <try>
+  kill -0 "$1" 2>/dev/null || return 0
+  [ "$3" = 0 ] && python3 "$SCRIPT_DIR/linear-claim.py" started-after "$1" "$2" 2>/dev/null
+}
 
 receipt_lock_take() {
   local lock="$1" i=0 seen owner
@@ -685,9 +705,9 @@ receipt_lock_take() {
     fi
     seen="$(cat "$lock" 2>/dev/null)"
     owner="${seen%%:*}"
-    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null \
+    if [ -n "$owner" ] && receipt_owner_gone "$owner" "$lock" "$i" \
        && [ -n "$seen" ] && [ "$seen" = "$(cat "$lock" 2>/dev/null)" ]; then
-      say "receipt: breaking the receipt lock at $lock -- it was left by pid $owner, which is no longer running"
+      say "receipt: breaking the receipt lock at $lock -- it was left by pid $owner, which no longer runs or is another process now"
       rm -f "$lock" 2>/dev/null || true
     fi
     sleep 0.1
@@ -1100,6 +1120,28 @@ receipt_transaction() {
   fi
   return 0
 }
+
+# A KEPT TREE WITH NO COMMIT OF ITS OWN STARTS FROM TODAY'S MAIN (ASK-7814). The worker cuts
+# a tree once and reuses it. 2026-12-22: a refused chief ticket was built again in a tree 6
+# commits behind, after main got the fix for the very test that had refused it. Only when
+# the branch was never pushed and HEAD is already in main, so nothing can be lost. --ff-only
+# refuses, and the tree stays as it was, when an uncommitted file is in the way.
+catch_up_tree() {
+  local tree def before
+  tree="$STATE_DIR/worktrees/$(printf '%s' "$ISSUE" | tr 'A-Z' 'a-z')"
+  [ -f "$tree/.git" ] || return 0
+  git -C "$tree" rev-parse -q --verify "refs/remotes/origin/$BRANCH" >/dev/null 2>&1 && return 0
+  def="$(git -C "$tree" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)" || def="origin/main"
+  git -C "$tree" fetch -q origin "${def#origin/}" 2>>"$LOG" || { say "tree not caught up: fetch failed in $tree"; return 0; }
+  before="$(git -C "$tree" rev-parse --short HEAD 2>/dev/null)"
+  git -C "$tree" merge-base --is-ancestor HEAD "$def" 2>/dev/null || return 0
+  if ! git -C "$tree" -c core.hooksPath=/dev/null merge -q --ff-only "$def" >>"$LOG" 2>&1; then
+    say "tree not caught up: $tree stays at $before, an uncommitted file is in the way of $def"; return 0
+  fi
+  [ "$before" = "$(git -C "$tree" rev-parse --short HEAD)" ] \
+    || say "tree caught up: $tree had no commit of its own, moved $before to $def"
+}
+catch_up_tree
 
 # Stamped once, before round 1, so "a PR this run opened" has one meaning in
 # every round (ASK-4112, merged_pr_for_branch_since).

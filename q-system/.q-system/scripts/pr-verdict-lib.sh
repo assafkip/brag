@@ -389,10 +389,10 @@ verdict_from_findings() {
   local f="$1" block
   [ -s "$f" ] || return 0
   block="$(findings_block "$f")"
-  printf '%s' "$block" | grep -q '^FINDINGS:' || return 0
-  if   printf '%s' "$block" | grep -qE '^blocker\|';    then printf 'BLOCK'
-  elif printf '%s' "$block" | _blocking_majors | grep -q .; then printf 'REQUEST CHANGES'
-  elif printf '%s' "$block" | grep -qE '^(major|minor|nit)\|'; then printf 'APPROVE WITH NITS'
+  grep -q '^FINDINGS:' <<<"$block" || return 0
+  if   grep -qE '^blocker\|' <<<"$block";    then printf 'BLOCK'
+  elif [ -n "$(printf '%s' "$block" | _blocking_majors)" ]; then printf 'REQUEST CHANGES'
+  elif grep -qE '^(major|minor|nit)\|' <<<"$block"; then printf 'APPROVE WITH NITS'
   # An empty block deriving APPROVE is a DELIBERATE contract, pinned by name in
   # test-severity-floor.sh: a round 2 that refutes everything must be able to land,
   # or approved PRs wedge forever. ASK-312 tried removing it and collided with that
@@ -1100,8 +1100,12 @@ later_round_drop_apply() {
 #   - a merge base is unknown, or a diff cannot be read
 #   - the approved head's PR diff is empty (nothing was approved to carry)
 #   - the PR's own diff changed between the two heads
+# ONE CHANGE OF THE PR'S DIFF CARRIES (ASK-4947): the commit in which `issue_runner.py close`
+# closes the work order. The close needs the approval, so it always lands after it, and it cost
+# PR 1503 and PR 1573 a round with nothing to read. order-close-delta.py proves from the diff that
+# the push holds that and no other line; without the script, or on any other answer, no carry.
 approval_carry_paths() {
-  local repo="$1" base="$2" approved="$3" head="$4" mb_a mb_h d_a d_h
+  local repo="$1" base="$2" approved="$3" head="$4" mb_a mb_h d_a d_h close
   [ -n "$repo" ] && [ -n "$base" ] && [ -n "$approved" ] && [ -n "$head" ] || { echo "no: missing input"; return 0; }
   # A missing object is said as missing, not as a rebase (PR #1082 review, minor).
   git -C "$repo" cat-file -e "${head}^{commit}" 2>/dev/null || { echo "no: ${head:0:12} is not in $repo"; return 0; }
@@ -1113,7 +1117,13 @@ approval_carry_paths() {
   d_a="$(git -C "$repo" diff --full-index --binary --no-renames "$mb_a" "$approved" 2>/dev/null)" || { echo "no: cannot read the approved PR diff"; return 0; }
   d_h="$(git -C "$repo" diff --full-index --binary --no-renames "$mb_h" "$head" 2>/dev/null)" || { echo "no: cannot read the PR diff at ${head:0:12}"; return 0; }
   [ -n "$d_a" ] || { echo "no: the approved head has an empty PR diff"; return 0; }
-  [ "$d_a" = "$d_h" ] || { echo "no: the push changes the PR's own diff, so a delta review reads it"; return 0; }
+  if [ "$d_a" != "$d_h" ]; then
+    close="$(python3 "$_PV_LIB_DIR/order-close-delta.py" "$repo" "$approved" "$head" 2>/dev/null)" || close=""
+    case "$close" in
+      "order-close "*) ;;
+      *) echo "no: the push changes the PR's own diff, so a delta review reads it (${close:-order-close-delta.py gave no answer})"; return 0 ;;
+    esac
+  fi
   echo "carry"
 }
 
@@ -1148,7 +1158,7 @@ approval_confirm_paths() {
   [ -n "$ns" ] || { echo "no: the delta is empty"; return 0; }
   while IFS=$'\t' read -r st p; do
     [ "$st" = "M" ] || { echo "no: the delta does not only modify files ($st $p)"; return 0; }
-    printf '%s\n' "$pr_files" | grep -qxF -- "$p" || { echo "no: $p is outside the approved PR files"; return 0; }
+    grep -qxF -- "$p" <<<"$pr_files" || { echo "no: $p is outside the approved PR files"; return 0; }
     case "/$p" in
       */.claude/*|/.github/*|*/hooks/*|*destructive*) echo "no: $p is a protected path, which always re-reviews in full"; return 0 ;;
     esac

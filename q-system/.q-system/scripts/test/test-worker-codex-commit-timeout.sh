@@ -36,7 +36,7 @@ LIB="$WORK/lib.sh"
   sed -n '/^RUNNER_DISPATCH_CLEARED=/,/^unset _s$/p' "$WORKER" | grep -q '^unset _s$' \
     || { echo "FATAL: could not lift the sentinel list block from $WORKER" >&2; exit 1; }
   sed -n '/^RUNNER_DISPATCH_CLEARED=/,/^unset _s$/p' "$WORKER"
-  for f in manual_issue_run_bills_plan run_bounded reap_group commit_runner_edits tree_fingerprint edits_in_last_10m codex_runner_note; do
+  for f in manual_issue_run_bills_plan run_bounded reap_group stage_runner_edits commit_runner_edits tree_fingerprint edits_in_last_10m codex_runner_note; do
     body="$(lift "$f")"
     [ -n "$body" ] || { echo "FATAL: could not lift $f() from $WORKER" >&2; exit 1; }
     printf '%s\n' "$body"
@@ -157,11 +157,11 @@ PY
 SYNC_WRITE_RC=$?
 [ -f "$SYNC" ] || bad "fixture: the stub $SYNC was not written (rc=$SYNC_WRITE_RC); WORK holds: $(ls -la "$WORK" 2>&1 | tr '\n' ' ')"
 NOTE="$(codex_runner_note ASK-9)"
-printf '%s' "$NOTE" | grep -q 'Do NOT call Linear' && ok "the Codex note says not to call Linear" || bad "no Linear line in the note"
-printf '%s' "$NOTE" | grep -q 'Do NOT run git add or git commit' && ok "the Codex note says not to commit" || bad "no commit line in the note"
+grep -q 'Do NOT call Linear' <<<"$NOTE" && ok "the Codex note says not to call Linear" || bad "no Linear line in the note"
+grep -q 'Do NOT run git add or git commit' <<<"$NOTE" && ok "the Codex note says not to commit" || bad "no commit line in the note"
 # Said on one line with the stub's own output and stderr: on CI run 46129612748
 # this went red while green locally, and the multi-line note hid why.
-printf '%s' "$NOTE" | grep -q 'DOR_MARKER for ASK-9' && ok "the note carries the issue the worker read" \
+grep -q 'DOR_MARKER for ASK-9' <<<"$NOTE" && ok "the note carries the issue the worker read" \
   || bad "the issue text is not in the note; stub said: $(python3 "$SYNC" comments ASK-9 --with-description 2>&1 | tr '\n' ' ') (python3=$(command -v python3), SYNC=$SYNC)"
 
 # 7. Call sites: both Codex launches are followed by the worker's commit, and the

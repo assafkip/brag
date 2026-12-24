@@ -14,6 +14,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../.." && pwd)"
 WORKER="$ROOT/q-system/.q-system/scripts/linear-worker.sh"
 
 WORK="$(mktemp -d)"
+# The free disk of this Mac decides nothing here (ASK-7562): the worker reads a floor of 0.
+printf '{"refuse_worktree_below_gb": 0}' > "$WORK/reaper.json"
+export KIPI_WORKTREE_REAPER_CONFIG="$WORK/reaper.json"
 cleanup() { kill "${SRV_PID:-}" 2>/dev/null; /bin/rm -rf "$WORK"; }
 trap cleanup EXIT
 
@@ -101,6 +104,7 @@ dry() {
 }
 flag() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ASK-811",{}).get(sys.argv[2],""))' "$STATE/linear-worker-attempts.json" "$1" 2>/dev/null; }
 mkdir -p "$STATE/codex-outage/env-alert.claim"
+mkdir -p "$STATE/codex-outage/asked-by"; : > "$STATE/codex-outage/asked-by/ASK-811"  # its own failure, or D1 holds nothing (ASK-3817)
 printf 'pid=1 claimed_at=now epoch=%s\n' "$(date +%s)" > "$STATE/codex-outage/env-alert.claim/holder"
 # Evidence for the driver's FAIL line (ASK-6627): the ledger as it stands and the
 # tail of what the worker said, per dry run. Printed every time, asserted never.

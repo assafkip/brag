@@ -44,6 +44,9 @@ REAL_PY="$(command -v python3)" || fail "python3 not on PATH"
 REAL_GIT="$(command -v git)"    || fail "git not on PATH"
 
 WORK="$(mktemp -d)"
+# The free disk of this Mac decides nothing here (ASK-7562): the worker reads a floor of 0.
+printf '{"refuse_worktree_below_gb": 0}' > "$WORK/reaper.json"
+export KIPI_WORKTREE_REAPER_CONFIG="$WORK/reaper.json"
 trap 'rm -rf "$WORK"' EXIT
 unset KIPI_LINEAR_CLAIMS KIPI_SESSION_ID CLAUDE_SESSION_ID KIPI_TARGET_REPO KIPI_DISPATCH_TARGETS 2>/dev/null || true
 
@@ -332,7 +335,7 @@ while IFS= read -r ln; do
   N_LAUNCH=$((N_LAUNCH + 1))
   case "$code" in *"$KNOWN_REVIEWER"*) KNOWN_HIT=1; continue ;; esac
   case "$code" in *"$KNOWN_REVIEWER_G20"*) continue ;; esac
-  printf '%s' "$code" | grep -q -- '--settings' || LAUNCHES="$LAUNCHES
+  grep -q -- '--settings' <<<"$code" || LAUNCHES="$LAUNCHES
 $ln"
 done < <(grep -nE "$LAUNCHERS" "$WORKER" | grep -vE '^[0-9]+:[[:space:]]*#')
 [ "$N_LAUNCH" -ge 3 ] || fail "H: found $N_LAUNCH agent launches, expected at least 3 (Sana, the stand-in, the reviewer); the census pattern is stale"
