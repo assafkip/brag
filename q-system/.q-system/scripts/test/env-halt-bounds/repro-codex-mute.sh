@@ -9,10 +9,20 @@
 #   run 2: Codex healthy, honest refusal (the run-F fixture, already in the suite)
 #   run 3: Codex outage again      -> expect 1 page.  ACTUAL: 0.
 set -uo pipefail
+# This suite stubs `claude` as the runner, so it asks for the Claude seat out loud;
+# without it the build and review route (RULE-2026-12-19-ROUTE, ASK-7393) would send
+# the run to fleet-run.sh and Bedrock. model_route.py reads this.
+export KIPI_ROUTE_SEAT=claude
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../.." && pwd)"
 WORKER="$REPO/q-system/.q-system/scripts/linear-worker.sh"
 WORK="$(mktemp -d)"
-trap 'kill "${SRV_PID:-}" 2>/dev/null' EXIT
+# The free disk of this Mac decides nothing here (ASK-7562): the worker reads a floor of 0.
+printf '{"refuse_worktree_below_gb": 0}' > "$WORK/reaper.json"
+export KIPI_WORKTREE_REAPER_CONFIG="$WORK/reaper.json"
+# The server kill alone left WORK behind, 51 MB a run with a worker checkout in
+# it (tmp.B6rHhsAdYy, 2026-12-22). Same cleanup as its sibling repros.
+cleanup() { kill "${SRV_PID:-}" 2>/dev/null; /bin/rm -rf "$WORK"; }
+trap cleanup EXIT
 
 cat > "$WORK/fixture-server.py" <<'PY'
 import json
@@ -86,7 +96,7 @@ SH
 make_skel() {
   local parent="$1" skel="$1/kipi-system"
   mkdir -p "$parent"
-  git init --quiet --bare "$parent/origin.git"
+  git init --quiet --bare "$parent/origin.git" && git -C "$parent/origin.git" symbolic-ref HEAD refs/heads/main
   git init --quiet "$skel"
   git -C "$skel" config user.email t@t; git -C "$skel" config user.name t
   : > "$skel/seed"; git -C "$skel" add seed; git -C "$skel" commit --quiet -m seed

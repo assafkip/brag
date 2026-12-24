@@ -10,6 +10,7 @@ Run: python3 test_launchd_health_check.py   (exit 0 = pass, 1 = fail)
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import subprocess
 import sys
@@ -116,6 +117,169 @@ check("a paused label that starts FAILING still pings",
 # the ledger reader must ignore comments and blanks, like every other kipi list
 _paused = wd.load_paused_labels()
 check("load_paused_labels returns a set", isinstance(_paused, set), True)
+
+# --- a paused job that is still a route consumer is RED (ASK-7558) -----------
+# A pause is a deliberate stop, but a producer still naming that job as its
+# consumer means new tickets are routed to a dead job. One red row per paused
+# label, even when several producer rows name it.
+_pc_tmp = Path(tempfile.mkdtemp())
+_pc_agents = _pc_tmp / "LaunchAgents"
+_pc_agents.mkdir()
+_pc_label = "com.kipi.linear-route-decide"
+_pc_ghost = "com.kipi.ghost-consumer"  # paused and named, but its plist is gone
+(_pc_agents / f"{_pc_label}.plist").write_text("<plist/>")
+_pc_paused = _pc_tmp / "launchd-paused.txt"
+_pc_paused.write_text(f"{_pc_label}  # paused for credit\n{_pc_ghost}\n")
+_pc_producers = _pc_tmp / "ticket-producers.json"
+_pc_producers.write_text(json.dumps({"producers": [
+    {"id": "chief-routine-runs",
+     "consumer": "q-system/.q-system/scripts/linear-route-decide.py",
+     "action": "routes it to the agent that fixes the chief code path it names"},
+    {"id": "chief-radar",
+     "consumer": "q-system/.q-system/scripts/linear-route-decide.py",
+     "action": "routes it to the agent that fixes the chief code path it names"},
+    {"id": "ghost",
+     "consumer": "q-system/.q-system/scripts/ghost-consumer.py",
+     "action": "consumes the ticket and merges the change"},
+]}))
+_pc_missing = object()
+_pc_saved = (wd.LAUNCH_AGENTS, wd.PAUSED_LABEL_FILES, wd.job_status,
+             getattr(wd, "PRODUCERS_FILE", _pc_missing), wd.stale_copy_problems)
+wd.LAUNCH_AGENTS = _pc_agents
+wd.PAUSED_LABEL_FILES = (_pc_paused,)
+wd.PRODUCERS_FILE = _pc_producers
+wd.job_status = lambda _label: ("not_loaded", None)
+wd.stale_copy_problems = lambda: []
+try:
+    _pc_problems = wd.discover_problems()
+finally:
+    (wd.LAUNCH_AGENTS, wd.PAUSED_LABEL_FILES, wd.job_status,
+     wd.PRODUCERS_FILE, wd.stale_copy_problems) = _pc_saved
+_pc_rows = [p for p in _pc_problems if p[0] == _pc_label]
+check("a paused job named as a route consumer is red", len(_pc_rows), 1)
+check("the red row is not the ordinary paused kind",
+      _pc_rows[0][1] if _pc_rows else None, "paused_consumer")
+check("the red row says RED and that the consumer is still named",
+      ("RED" in (_pc_rows[0][2] if _pc_rows else ""),
+       "consumer" in (_pc_rows[0][2] if _pc_rows else "")), (True, True))
+_pc_ghost_rows = [p for p in _pc_problems if p[0] == _pc_ghost]
+check("a named paused consumer with no plist still gets one red row",
+      [(p[1], "consumer" in p[2]) for p in _pc_ghost_rows],
+      [("paused_consumer", True)])
+# The red row stays visible in the report, but it does not page: the ticket
+# gate routes new tickets around the paused consumer, so a 6-hourly page for
+# a deliberate, documented pause is noise. A real dark job still gets through.
+check("a paused consumer is visible but never paged",
+      wd.problems_to_ping([(_pc_label, "paused_consumer", wd.PAUSED_CONSUMER_DETAIL)], {}, now),
+      [])
+check("a paused consumer stays silent even after the TTL",
+      wd.problems_to_ping([(_pc_label, "paused_consumer", wd.PAUSED_CONSUMER_DETAIL)],
+                          {_pc_label: {"pinged_at": 0, "kind": "paused_consumer"}}, now),
+      [])
+check("a real dark job still pages alongside a paused consumer",
+      wd.problems_to_ping([(_pc_label, "paused_consumer", wd.PAUSED_CONSUMER_DETAIL),
+                           ("dark-one", "not_loaded", "installed but not running")],
+                          {}, now),
+      [("dark-one", "not_loaded", "installed but not running")])
+
+# --- a consumer's launchd label need not equal its script stem (ASK-7558) ----
+# linear-dor-drafter.py runs as com.kipi.linear-dor and fleet-health-daily.py as
+# com.kipi.fleet-health. The tree's heartbeat table and plists carry that map.
+_alias_tmp = Path(tempfile.mkdtemp())
+_alias_agents = _alias_tmp / "LaunchAgents"
+_alias_agents.mkdir()
+_alias_paused = _alias_tmp / "launchd-paused.txt"
+_alias_paused.write_text("com.kipi.linear-dor\ncom.kipi.fleet-health\n")
+_alias_producers = _alias_tmp / "ticket-producers.json"
+_alias_producers.write_text(json.dumps({"producers": [
+    {"id": "linear-dor-failure",
+     "consumer": "q-system/.q-system/scripts/linear-dor-drafter.py",
+     "action": "re-runs the nightly DoR draft"},
+    {"id": "fleet-health-daily",
+     "consumer": "q-system/.q-system/scripts/fleet-health-daily.py",
+     "action": "re-runs the finding's own check daily"},
+]}))
+_alias_missing = object()
+_alias_saved = (wd.LAUNCH_AGENTS, wd.PAUSED_LABEL_FILES, wd.job_status,
+                getattr(wd, "PRODUCERS_FILE", _alias_missing), wd.stale_copy_problems)
+wd.LAUNCH_AGENTS = _alias_agents
+wd.PAUSED_LABEL_FILES = (_alias_paused,)
+wd.PRODUCERS_FILE = _alias_producers
+wd.job_status = lambda _label: ("not_loaded", None)
+wd.stale_copy_problems = lambda: []
+try:
+    _alias_problems = wd.discover_problems()
+finally:
+    (wd.LAUNCH_AGENTS, wd.PAUSED_LABEL_FILES, wd.job_status,
+     wd.PRODUCERS_FILE, wd.stale_copy_problems) = _alias_saved
+for _alias_label in ("com.kipi.linear-dor", "com.kipi.fleet-health"):
+    _alias_rows = [p for p in _alias_problems if p[0] == _alias_label]
+    check(f"{_alias_label} alias consumer is red",
+          [(p[1], "consumer" in p[2]) for p in _alias_rows],
+          [("paused_consumer", True)])
+
+# --- the pause ledger never masks the job's real loaded state (ASK-7558) -----
+_status_saved = wd.job_status
+try:
+    wd.job_status = lambda _label: ("failing", 1)
+    _loaded_failing = wd.status_problem(
+        "com.kipi.linear-route-decide",
+        {"com.kipi.linear-route-decide"}, {"com.kipi.linear-route-decide"})
+    wd.job_status = lambda _label: ("ok", 0)
+    _loaded_healthy = wd.status_problem(
+        "com.kipi.linear-route-decide",
+        {"com.kipi.linear-route-decide"}, {"com.kipi.linear-route-decide"})
+    wd.job_status = lambda _label: ("unknown", None)
+    _unknown_paused_consumer = wd.status_problem(
+        "com.kipi.linear-route-decide",
+        {"com.kipi.linear-route-decide"}, {"com.kipi.linear-route-decide"})
+finally:
+    wd.job_status = _status_saved
+check("a paused consumer that is loaded and failing reports failing",
+      _loaded_failing, ("com.kipi.linear-route-decide", "failing", "exit 1"))
+check("a loaded failing paused consumer still pages",
+      wd.problems_to_ping([_loaded_failing], {}, now),
+      [("com.kipi.linear-route-decide", "failing", "exit 1")])
+check("a loaded failing paused consumer has a Linear detector",
+      wd.LINEAR_DETECTOR_BY_KIND.get(_loaded_failing[1]) is not None, True)
+check("a stale pause line does not mark a loaded healthy consumer red",
+      _loaded_healthy, None)
+check("unknown launchctl state keeps a paused consumer visible",
+      _unknown_paused_consumer,
+      ("com.kipi.linear-route-decide", "paused_consumer", wd.PAUSED_CONSUMER_DETAIL))
+
+_stale_tmp = Path(tempfile.mkdtemp())
+_stale_agents = _stale_tmp / "LaunchAgents"
+_stale_agents.mkdir()
+_stale_label = "com.kipi.linear-route-decide"
+(_stale_agents / f"{_stale_label}.plist").write_text("<plist/>")
+_stale_paused = _stale_tmp / "launchd-paused.txt"
+_stale_paused.write_text(f"{_stale_label}\n")
+_stale_producers = _stale_tmp / "ticket-producers.json"
+_stale_producers.write_text(json.dumps({"producers": [{
+    "id": "chief-routine-runs",
+    "consumer": "q-system/.q-system/scripts/linear-route-decide.py",
+    "action": "routes it to the agent that fixes the chief code path it names"}]}))
+_stale_missing = object()
+_stale_saved = (wd.LAUNCH_AGENTS, wd.PAUSED_LABEL_FILES, wd.job_status,
+                getattr(wd, "PRODUCERS_FILE", _stale_missing), wd.stale_copy_problems)
+wd.LAUNCH_AGENTS = _stale_agents
+wd.PAUSED_LABEL_FILES = (_stale_paused,)
+wd.PRODUCERS_FILE = _stale_producers
+wd.stale_copy_problems = lambda: []
+try:
+    wd.job_status = lambda _label: ("ok", 0)
+    _healthy_problems = wd.discover_problems()
+    wd.job_status = lambda _label: ("failing", 1)
+    _failing_problems = wd.discover_problems()
+finally:
+    (wd.LAUNCH_AGENTS, wd.PAUSED_LABEL_FILES, wd.job_status,
+     wd.PRODUCERS_FILE, wd.stale_copy_problems) = _stale_saved
+check("discover does not re-add a healthy paused consumer",
+      [p for p in _healthy_problems if p[0] == _stale_label], [])
+check("discover reports a loaded failing paused consumer",
+      [p for p in _failing_problems if p[0] == _stale_label],
+      [(_stale_label, "failing", "exit 1")])
 
 # --- dry-run flag parsing (ASK-181) ------------------------------------------
 # THE REPRODUCER: the old test was `"--dry" in sys.argv`, an exact string match, so
@@ -277,8 +441,14 @@ def run_capture(problems, fleet_health, dry=False, state=None):
     instead of by the live call that used to prove it as a side effect.
     """
     saved = (wd.discover_problems, wd.load_state, wd.write_state,
-             wd.send_ping, wd._FLEET_HEALTH, wd.run_intent_check)
+             wd.send_ping, wd._FLEET_HEALTH, wd.run_intent_check,
+             wd.publish_heartbeat_pauses)
     pings, writes = [], []
+    # Stubbed like run_intent_check: live, it runs `gh variable set` on the repo.
+    wd.publish_heartbeat_pauses = lambda dry_run: _intent_calls.append(f"pauses:{dry_run}")
+    # Live, it closes real Linear tickets (PR #1201: an unstubbed call closed 3).
+    _saved_close = wd.close_recovered_tickets
+    wd.close_recovered_tickets = lambda dry_run: None
     _intent_calls.clear()
     wd.discover_problems = lambda: (_intent_calls.append("discover"), problems)[1]
     wd.load_state = lambda: dict(state or {})
@@ -293,8 +463,10 @@ def run_capture(problems, fleet_health, dry=False, state=None):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             wd.run(dry)
     finally:
+        wd.close_recovered_tickets = _saved_close
         (wd.discover_problems, wd.load_state, wd.write_state,
-         wd.send_ping, wd._FLEET_HEALTH, wd.run_intent_check) = saved
+         wd.send_ping, wd._FLEET_HEALTH, wd.run_intent_check,
+         wd.publish_heartbeat_pauses) = saved
     return out.getvalue(), err.getvalue(), pings, writes
 
 
@@ -884,7 +1056,7 @@ finally:
 # delivered case a send_ping hardcoded to False would pass and page nobody, ever.
 #
 # SCAR, sp-7773af84, measured 2026-08-14. This block used to drive a
-# $KIPI_SLACK_WEBHOOK on a refused port. On 2026-08-10 slack-notify.sh's
+# Slack webhook env var on a refused port. On 2026-08-10 slack-notify.sh's
 # destination changed from Slack to Linear and it stopped reading a webhook at
 # all, so the knob these assertions turned was inert and they were really
 # measuring whether the RUNNER HAD A LINEAR KEY. That cannot be green anywhere:
@@ -948,8 +1120,10 @@ with tempfile.TemporaryDirectory() as _capdir:
 def _run_with_verdict(delivered, state=None):
     """run() live, send_ping scripted to `delivered`. Returns the state written."""
     saved = (wd.discover_problems, wd.load_state, wd.write_state,
-             wd.send_ping, wd.run_intent_check, wd.file_linear_findings)
+             wd.send_ping, wd.run_intent_check, wd.file_linear_findings,
+             wd.close_recovered_tickets)
     writes = []
+    wd.close_recovered_tickets = lambda dry_run: None
     wd.discover_problems = lambda: [_ONE_DEAD_JOB]
     wd.load_state = lambda: dict(state or {})
     wd.write_state = writes.append
@@ -964,7 +1138,8 @@ def _run_with_verdict(delivered, state=None):
             wd.run(False)
     finally:
         (wd.discover_problems, wd.load_state, wd.write_state,
-         wd.send_ping, wd.run_intent_check, wd.file_linear_findings) = saved
+         wd.send_ping, wd.run_intent_check, wd.file_linear_findings,
+         wd.close_recovered_tickets) = saved
     return writes[-1] if writes else {}, err.getvalue()
 
 
@@ -1137,8 +1312,10 @@ def _cov_capture(findings, due, outcomes, delivered):
 
 _cov_commits, _cov_filed, _cov_pings, _ = _cov_capture(
     _UNDECLARED, [], {"launchd-intent-coverage": {"created": 1}}, False)
-check("the coverage rollup is filed on a run with no drift due at all",
-      _cov_filed, [_COVERAGE_KEY])
+# ASK-592 RED/GREEN: the rollup reopened ASK-592 on every run, even right after a
+# recorded triage close. Red on origin/main (filed == [_COVERAGE_KEY]); retired to
+# a log line, so nothing reaches the filer.
+check("the coverage rollup is NOT filed to Linear (ASK-592)", _cov_filed, [])
 check("and it pages nobody", _cov_pings, [])
 check("a run with nothing due still records its run counts", len(_cov_commits), 1)
 
@@ -1155,9 +1332,9 @@ check("and the operator is told the alert went nowhere",
       "NOT delivered" in _leak_err, True)
 check("the drift page still says only what drifted",
       _leak_pings, ["launchd intent drift: 1 job(s)"])
-check("both the drift finding and the rollup reached the filer",
+check("the drift finding reaches the filer and the retired rollup does not",
       sorted(_leak_filed),
-      [_COVERAGE_KEY, "fleet-health/launchd-intent-drift/com.kipi.drifting"])
+      ["fleet-health/launchd-intent-drift/com.kipi.drifting"])
 check("the drift's own NEW issue is still delivery",
       _cov_capture(_MIXED, _MIXED_DUE,
                    {"launchd-intent-drift": {"created": 1},

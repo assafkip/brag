@@ -411,6 +411,77 @@ def reviewer_slot_posted(pr_obj):
     return False
 
 
+#: The start of pr-review-agent.sh's CAP_MSG, the description of the PENDING
+#: status it posts when a PR reaches its round cap.
+CAP_STATUS_PREFIX = "review cap reached"
+_LADDER = {}
+
+
+def _this_pr_capped(slug, pr, records_dir):
+    """Does THIS PR carry a review-cap marker? cap-ladder.py's cap_sigs answers.
+
+    ASKED, NOT COPIED (ASK-5844): cap_sigs is the one definition of capped, and
+    it keys the review cap on this PR's own .round-cap marker file. A ladder
+    that cannot be loaded answers True, the side that leaves the PR alone (the
+    old behaviour), and says so; it never aborts the whole selection (PR #918
+    review round 1).
+    """
+    if "mod" not in _LADDER:
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "cap_ladder", os.path.join(HERE, "cap-ladder.py"))
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+        except Exception as exc:  # any load failure: fail toward "capped"
+            sys.stderr.write("review-redrive: cap-ladder.py could not be loaded (%s: %s); "
+                             "a cap status is taken at its word\n" % (type(exc).__name__, exc))
+            mod = None
+        _LADDER["mod"] = mod
+    if _LADDER["mod"] is None:
+        return True
+    from pathlib import Path
+    return any(s.startswith("reviewcap:") for s in
+               _LADDER["mod"].cap_sigs({}, slug, pr, Path(records_dir)))
+
+
+def inherited_cap_status(pr_obj, slug, records_dir, open_on_head=()):
+    """True when every reviewer slot on the head is a cap status this PR never earned.
+
+    GitHub statuses belong to the COMMIT, not the PR. Measured 2026-11-27: PR
+    #903 was opened on #899's head commit 9a0b8c6a, so #899's PENDING "review cap
+    reached (3)" showed on #903 too. reviewer_slot_posted() read that as a spoken
+    gate, so #903 never got its first review; only pr-899 and pr-893 had markers.
+    A cap status counts only when THIS PR's marker says it is capped.
+
+    EXCEPT WHILE THE CAPPED PR IS STILL OPEN on the same head (PR #918 review
+    round 1, major): a review of this PR posts on the shared commit and would
+    overwrite that PR's cap hold with a verdict it never earned. Then the cap
+    stands and cap-ladder.py owns both. `open_on_head` is the other open PR
+    numbers whose head is this commit.
+
+    Every reviewer slot is read, not only the gating one (round 1, minor): the
+    codex engine's cap posts on its own slot. The rollup carries no description
+    (measured on PR #912: __typename, context, startedAt, state, targetUrl), so
+    a PENDING slot costs one statuses call, the same one floor_ran makes.
+    """
+    slots = [c for c in pr_obj.get("statusCheckRollup") or []
+             if isinstance(c, dict) and c.get("__typename") == "StatusContext"
+             and CI.is_reviewer_slot(c.get("context") or "")]
+    if not slots or any((c.get("state") or "").upper() != "PENDING" for c in slots):
+        return False
+    latest = {}
+    for st in _statuses(slug, pr_obj.get("headRefOid") or ""):
+        # The API lists newest first; the first row per context is the live one.
+        if isinstance(st, dict) and (st.get("context") or "") not in latest:
+            latest[st.get("context") or ""] = st.get("description") or ""
+    if not all(latest.get(c.get("context") or "", "").startswith(CAP_STATUS_PREFIX)
+               for c in slots):
+        return False
+    if _this_pr_capped(slug, pr_obj.get("number"), records_dir):
+        return False
+    return not any(_this_pr_capped(slug, n, records_dir) for n in open_on_head)
+
+
 def floor_ran(pr_obj, slug=""):
     """Did the reviewer floor mark this head, so an absent verdict reads red?
 
@@ -484,10 +555,45 @@ def classify(record, head_sha):
 head_provenance = CI.head_provenance
 
 
+def red_ci_refusal(records_dir, slug, pr, head, pr_obj=None):
+    """The reviewer's red-CI record for this head (ci_red.py), else None. Imported,
+    not re-derived: one key rule for the writer and every reader.
+
+    A record is for the head it names, but a re-run can turn its checks green
+    WITHOUT moving the head. With the PR's rollup supplied, a record whose checks
+    are all green is retired instead of suppressing a recovered PR. If any CI
+    check is red right now the record still does its job, even when the red moved
+    to a different check.
+    """
+    if not head or not slug:
+        return None
+    spec = importlib.util.spec_from_file_location("ci_red", os.path.join(HERE, "ci_red.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    try:
+        path = mod.path_for(str(records_dir), slug, pr)
+        rec = mod.read(path, head)
+        if rec is None:
+            return None
+        if pr_obj is not None:
+            if CI.failing_checks(pr_obj):
+                return rec
+            buckets = mod.rollup_buckets(pr_obj.get("statusCheckRollup"),
+                                         CI.FAILED_STATES, CI.FAILED_CONCLUSIONS)
+            if mod.recovered(rec, buckets):
+                mod.clear(path)
+                return None
+        return rec
+    except Exception:  # noqa: BLE001 - an unreadable key offers the PR, the old behaviour
+        return None
+
+
 def candidates(repo_dir, records_dir):
     slug = slug_for_repo(repo_dir)
     out = []
-    for pr_obj in CI.list_prs(repo_dir):
+    # Listed once: inherited_cap_status needs the other open PRs on a head.
+    open_prs = list(CI.list_prs(repo_dir))
+    for pr_obj in open_prs:
         # A FORK IS NEVER A CANDIDATE (PR #211 round 2, MAJOR 1; captured first
         # as sp-f7e6334d and arriving here as a finding).
         #
@@ -534,10 +640,25 @@ def candidates(repo_dir, records_dir):
         issue, agent, source = attributed
         slots = reviewer_slot_failing(pr_obj)
         pr = pr_obj.get("number")
+        # A RED BUILD SPENDS NO RE-REVIEW (ASK-7321, chief #604). The reviewer refused
+        # this head because CI is red and said so in ci_red.py's record; a re-review
+        # would refuse again and burn the one attempt per head. Red CI is ci-redrive's
+        # event. A push moves the head, the record goes stale, and the PR is offered.
+        if red_ci_refusal(records_dir, slug, pr, pr_obj.get("headRefOid"), pr_obj):
+            sys.stderr.write("review-redrive: PR #%s was refused for red CI at %s -- "
+                             "not offered; CI is ci-redrive's.\n"
+                             % (pr, (pr_obj.get("headRefOid") or "?")[:8]))
+            continue
         record = read_record(records_dir, pr, slug)
         if not slots:
-            if reviewer_slot_posted(pr_obj):
+            others = [p.get("number") for p in open_prs
+                      if p is not pr_obj and p.get("headRefOid")
+                      and p.get("headRefOid") == pr_obj.get("headRefOid")]
+            if reviewer_slot_posted(pr_obj) and \
+                    not inherited_cap_status(pr_obj, slug, records_dir, others):
                 # A gating verdict exists and is not failing. Nothing to redrive.
+                # An inherited cap status (another PR's, on a shared commit) is
+                # not this PR's verdict and falls through (ASK-5844).
                 continue
             if record is CORRUPT_RECORD:
                 # Say what is true: the record is there and unreadable. Naming it
@@ -810,10 +931,14 @@ def escalate(path, cand):
     """
     if not CI.ledger_claim(path, cand["issue"], escalate_flag(cand)):
         return False
-    CI.notify(
-        "review-redrive: %s PR #%s still has %s failing after the machine tier. "
-        "What the machine tried: one %s at %s. The reviewer's record now reads "
-        "%s. %s"
+    # THE FLAG IS THE HAND-OFF, THE PAGE IS GONE (ASK-3824). cap-ladder.py reads
+    # this review_escalated_* flag on an open PR and moves it on: an RCA, a new PR
+    # on the same branch, the next rung. The page went into a 1054-deep alert
+    # lane and nothing there could act on a PR.
+    sys.stderr.write(
+        "review-redrive: %s PR #%s still has %s failing after the machine tier "
+        "(one %s at %s; the reviewer's record reads %s). cap-ladder.py takes it "
+        "at its next run (every 2h). %s\n"
         % (cand["issue"], cand["pr"], (", ".join(cand["slots"]) or "(never posted)"), cand["action"],
            (cand["head_sha"] or "an unknown head")[:8], cand["reason"],
            cand["url"]))
@@ -842,6 +967,16 @@ def cmd_select(cands, show_all):
         # it ahead of the in-flight gates does not reintroduce the false-page
         # hazard those gates exist for.
         if CI.capout_skip(path, c["issue"], "review-redrive", c["pr"]):
+            continue
+        # A LIVE LANE, BOTH ACTIONS (ASK-4095). A rework would put a second writer
+        # on the lane's branch; a re-review would spend a round of the lane's own
+        # review cap. The rule is ci-redrive's lane_live, so the two redrives
+        # cannot disagree about whose PR it is.
+        lane = CI.lane_live(c["issue"], path)
+        if lane:
+            sys.stderr.write(
+                "review-redrive: %s PR #%s needs %s but a lane is on it (%s) -- not "
+                "offering it.\n" % (c["issue"], c["pr"], c["action"], lane))
             continue
         # IN-FLIGHT GATES, BOTH ACTIONS, BEFORE THE LEDGER IS READ. Each action
         # launches a different long-running process, so each needs its own

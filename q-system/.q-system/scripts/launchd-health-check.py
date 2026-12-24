@@ -36,6 +36,7 @@ permanent, undeletable action is the real number. It writes nothing: no issue, n
 state file, no ping. Any flag that is not a dry alias is REFUSED, never run live.
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -216,16 +217,208 @@ def job_status(label):
     return classify_status(result.returncode, result.stdout)
 
 
-def status_problem(label, paused):
-    """The (label, kind, detail) for one job, or None when it is healthy."""
+def load_stopped_labels():
+    """Every label deliberately stopped, by EITHER source: the pause ledgers above,
+    or launchd-intent.json declaring it disabled (ASK-4055, PR #676 round 1).
+
+    The union, not the manifest's resolution. launchd-intent-verify resolves a
+    disagreement in the manifest's favour, which is right for a writer deciding
+    what to re-arm, and wrong for a reporter: a job paused in a ledger and marked
+    enabled in the manifest would be paged as dark, with a body saying it is not
+    in the ledger. Either source stopping a job is a deliberate stop; the
+    disagreement itself is launchd-intent-verify's conflict report to raise. An
+    unreadable manifest leaves the ledgers, so this never reads wider than today.
+    """
+    stopped = load_paused_labels()
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "iv_for_stopped", Path(__file__).resolve().parent / "launchd-intent-verify.py")
+        iv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(iv)
+        texts = [t for t in (iv.read_text(q) for q in iv.LEGACY_PAUSED_FILES) if t]
+        intent, _conflicts = iv.load_intent(iv.read_text(iv.INTENT_MANIFEST), texts)
+        stopped |= {k for k, v in intent.items() if v == iv.DISABLED}
+    except Exception:  # noqa: BLE001 - an unreadable manifest leaves the ledgers
+        pass
+    return stopped
+
+
+# The producer registry names the jobs that consume tickets. A paused job still
+# named there is not an ordinary deliberate pause: new tickets are being routed
+# to a consumer that cannot run. It gets one red row per label.
+DEFAULT_PRODUCERS_FILE = HERE.parent / "ticket-producers.json"
+PRODUCERS_FILE = DEFAULT_PRODUCERS_FILE
+TICKET_PRODUCERS_FILE = DEFAULT_PRODUCERS_FILE
+HEARTBEAT_JOBS_FILE = HERE.parent / "heartbeat-jobs.json"
+LAUNCHD_PLIST_DIR = HERE
+PAUSED_CONSUMER_DETAIL = "RED: paused but still named as a ticket consumer"
+_CONSUMER_SCRIPT = re.compile(r"[\w.\-/~]+\.(?:py|sh)\b")
+_PLIST_SCRIPT = re.compile(r"q-system/\.q-system/scripts/[\w.-]+\.(?:py|sh)\b")
+
+
+def _producers_file(path=None):
+    """The registry to read. Either public name can be pointed at a fixture."""
+    if path is not None:
+        return Path(path)
+    if PRODUCERS_FILE != DEFAULT_PRODUCERS_FILE:
+        return Path(PRODUCERS_FILE)
+    return Path(TICKET_PRODUCERS_FILE)
+
+
+def _consumer_script_stem(consumer):
+    match = re.search(r"[\w.\-/~]+\.(?:py|sh)\b", consumer or "")
+    if not match:
+        return ""
+    return re.sub(r"\.(?:py|sh)$", "", os.path.basename(match.group(0)))
+
+
+def _producer_consumers(path=None):
+    try:
+        data = json.loads(_producers_file(path).read_text())
+    except (OSError, ValueError):
+        return []
+    consumers = []
+    for row in data.get("producers") or []:
+        consumers.append(row.get("consumer"))
+        consumers.extend(rt.get("consumer") for rt in row.get("routes") or []
+                         if isinstance(rt, dict))
+    return [c for c in consumers if c]
+
+
+def _consumer_script_path(consumer):
+    match = _CONSUMER_SCRIPT.search(consumer or "")
+    if not match:
+        return ""
+    path = match.group(0).replace("\\", "/")
+    marker = "q-system/.q-system/scripts/"
+    if marker in path:
+        return path[path.index(marker):]
+    return path
+
+
+def _launchd_labels_by_script():
+    """{script path: launchd labels} from heartbeat-jobs.json and the plists."""
+    labels = {}
+    try:
+        data = json.loads(Path(HEARTBEAT_JOBS_FILE).read_text())
+        jobs = data.get("jobs") or {}
+        rows = jobs.values() if isinstance(jobs, dict) else jobs
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            producer, label = row.get("producer"), row.get("launchd")
+            if producer and label:
+                labels.setdefault(producer, set()).add(label)
+    except (OSError, ValueError):
+        pass
+    try:
+        names = os.listdir(LAUNCHD_PLIST_DIR)
+    except OSError:
+        names = []
+    for name in names:
+        if not name.endswith(".plist"):
+            continue
+        label = name[:-len(".plist")]
+        try:
+            text = (Path(LAUNCHD_PLIST_DIR) / name).read_text()
+        except OSError:
+            continue
+        for match in _PLIST_SCRIPT.finditer(text):
+            producer = match.group(0)
+            if os.path.basename(producer) in ("install-plist.sh", "kipi-job-pinned.sh",
+                                              "heartbeat.py"):
+                continue
+            labels.setdefault(producer, set()).add(label)
+    return labels
+
+
+def producer_consumer_stems(path=None):
+    """Launchd label stems for every script named as a producer/route consumer."""
+    stems = set()
+    for consumer in _producer_consumers(path):
+        stem = _consumer_script_stem(consumer)
+        if stem:
+            stems.add(stem)
+    return stems
+
+
+def producer_consumer_launchd_labels(path=None):
+    """The declared launchd labels for every script consumer in the registry."""
+    table = _launchd_labels_by_script()
+    labels = set()
+    for consumer in _producer_consumers(path):
+        labels |= table.get(_consumer_script_path(consumer), set())
+    return labels
+
+
+def paused_route_consumer_labels(paused, path=None):
+    """The paused labels that ticket-producers.json still names as consumers."""
+    stems = producer_consumer_stems(path)
+    declared = producer_consumer_launchd_labels(path)
+    if not stems and not declared:
+        return set()
+    return {label for label in paused
+            if label in declared or label.rsplit(".", 1)[-1] in stems}
+
+
+# A job whose exit code IS its answer (ASK-1687, ASK-2551). io.askconsulting.ask-sameness
+# exits 1 when its content gate says FAIL; that is the report working, not the
+# job breaking. Counted as a failure, it reopened ASK-1687 on 2026-12-15, hours
+# after triage had closed it as a verdict. A declared map, not a word list: the
+# job's owner names the exact (label, exit) pairs, and anything not declared
+# still pages. Read by this script and by fleet-health-daily.py's detector.
+VERDICT_EXITS_FILE = Path(__file__).resolve().parent.parent / "launchd-verdict-exits.json"
+
+
+def load_verdict_exits(path=None):
+    """{label: {exit_code(int): reason}} from launchd-verdict-exits.json; {} if unreadable."""
+    try:
+        data = json.loads(Path(path or VERDICT_EXITS_FILE).read_text())
+    except (OSError, ValueError):
+        return {}
+    out = {}
+    for label, codes in (data.get("jobs") or {}).items():
+        out[label] = {int(k): v for k, v in (codes or {}).items() if str(k).lstrip("-").isdigit()}
+    return out
+
+
+def verdict_reason(label, code, verdicts=None):
+    """The declared reason when `code` is `label`'s verdict exit, else None."""
+    table = load_verdict_exits() if verdicts is None else verdicts
+    try:
+        return (table.get(label) or {}).get(abs(int(code)))
+    except (TypeError, ValueError):
+        return None
+
+
+def status_problem(label, paused, paused_consumers=None):
+    """The (label, kind, detail) for one job, or None when it is healthy.
+
+    A paused label that ticket-producers.json still names as a consumer is RED,
+    not an ordinary deliberate pause. `paused_consumers` is the precomputed set
+    for the caller's registry; a direct caller gets it computed once here.
+    The job's actual loaded state wins over a possibly stale pause ledger.
+    """
     kind, code = job_status(label)
     if kind == "failing":
+        if verdict_reason(label, code):
+            return None  # its declared verdict exit: the job ran and answered
         return (label, "failing", f"exit {code}")
-    if kind != "not_loaded":
+    if kind == "ok":
         return None
     if label in paused:
+        if paused_consumers is None:
+            paused_consumers = paused_route_consumer_labels(paused)
+        if label in paused_consumers:
+            return (label, "paused_consumer", PAUSED_CONSUMER_DETAIL)
+        if kind == "unknown":
+            return None
         # Intentional. Reported so it stays visible, never pinged.
         return (label, "paused", "paused on purpose")
+    if kind == "unknown":
+        return None
     return (label, "not_loaded", "installed but not running")
 
 
@@ -236,9 +429,15 @@ def discover_problems():
     denylisted families; a watched prefix beats the denylist."""
     problems = []
     unwatched = {}
-    paused = load_paused_labels()
+    paused = load_stopped_labels()
+    # The issue's red line is specifically the pause LEDGER naming a consumer.
+    # The intent manifest can also stop a job; it is not a producer-routing
+    # decision, so it does not turn that job into a dead ticket consumer here.
+    paused_ledger = load_paused_labels()
+    paused_consumers = paused_route_consumer_labels(paused_ledger) if paused_ledger else set()
     watched = load_watched_prefixes()
     ignored = load_ignored_prefixes()
+    checked = set()
     for plist in sorted(LAUNCH_AGENTS.glob("*.plist")):
         label = plist.stem
         is_watched = label.startswith(watched)
@@ -246,14 +445,48 @@ def discover_problems():
             continue
         if not is_watched:
             unwatched.setdefault(family_of(label), []).append(label)
-        problem = status_problem(label, paused)
+        checked.add(label)
+        problem = status_problem(label, paused, paused_consumers)
         if problem:
             problems.append(problem)
+    # A paused consumer may have no plist on this host any more. It is still a
+    # dead route, so it gets the same single red row, once per label. A loaded
+    # healthy job is a stale ledger line, not a dead consumer.
+    for label in sorted(paused_consumers - checked):
+        kind, code = job_status(label)
+        if kind == "failing":
+            if verdict_reason(label, code):
+                continue
+            problems.append((label, "failing", f"exit {code}"))
+        elif kind == "ok":
+            continue
+        else:
+            problems.append((label, "paused_consumer", PAUSED_CONSUMER_DETAIL))
     for family, members in sorted(unwatched.items()):
         problems.append((family, "unwatched_family",
                          f"{len(members)} installed job(s) in a family neither "
                          f"watched nor denylisted"))
+    problems.extend(stale_copy_problems())
     return problems
+
+
+def stale_copy_problems(module=None):
+    """A job that is loaded and exits 0 can still be running an old COPY of its
+    script (ASK-7790: two janitor merges on 2026-12-21 were not live until an
+    agent ran the installer by hand). deployed_copies.stale() compares each copy
+    to origin/main. A check that could not run is a finding too: unknown is not
+    current."""
+    try:
+        if module is None:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location(
+                "deployed_copies", HERE / "deployed_copies.py")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        return list(module.stale(module.ROOT, Path.home(), LAUNCH_AGENTS))
+    except Exception as exc:  # noqa: BLE001
+        return [("deployed-copies", "stale_copy",
+                 f"check could not run: {exc.__class__.__name__}: {exc}"[:300])]
 
 
 def load_state():
@@ -281,8 +514,8 @@ def notify_channel_configured():
     cannot stop the watchdog.
 
     That destination is LINEAR, not Slack, since 2026-08-10. This paragraph used
-    to name the webhook resolution order ($KIPI_SLACK_WEBHOOK, then
-    ~/.config/kipi/slack-webhook) and it outlived the channel by four days --
+    to name the retired webhook resolution order (an env var, then
+    a state file) and it outlived the channel by four days --
     which is the same way sp-7773af84 stayed invisible. The resolution order is
     deliberately NOT restated here; it belongs to the function being borrowed.
 
@@ -619,26 +852,25 @@ def file_intent_coverage(intent, findings, coverage_tuple, dry_run):
 
     Never raises, for the same reason as the rest of this file: a watchdog that
     dies over a Linear failure stops watching launchd.
+
+    RETIRED FROM LINEAR (ASK-592, sp-3e2d479d, 2026-12-14). The rollup reopened
+    ASK-592 on every run while any job was undeclared (163 of ~160), including
+    right after a recorded triage close, and the 12-12 and 12-13 triage found no
+    one acts on it. Founder 2026-12-13: a run must not create tickets, and a ticket
+    needs a consumer and an action. The count still prints here every run; drift on
+    a DECLARED job still files and pages through run_intent_check.
     """
     try:
         rolled = intent.coverage_findings(
             findings, coverage_tuple, _fleet_health().finding_key)
-        if not rolled:
-            return
-        outcome = _fleet_health().file_findings(
-            rolled, apply=not dry_run, filer="launchd-intent-verify.py")
     except Exception as exc:  # noqa: BLE001
-        print(f"intent coverage NOT filed to Linear: {exc}", file=sys.stderr)
+        print(f"intent coverage could not be counted: {exc}", file=sys.stderr)
+        return
+    if not rolled:
         return
     declared, total = coverage_tuple
-    landed = sum(outcome.get(bucket, 0) for bucket in LANDED_BUCKETS)
-    # Says which of the two it is. "0 filed" reads as "nothing to report" unless
-    # the line also says a gap existed -- the `unfiled=` scar on
-    # linear_report_line, one detector over.
-    print(f"intent coverage {'would be' if dry_run else ''} filed: "
-          f"{total - declared} of {total} installed job(s) undeclared, "
-          f"{landed} of 1 rollup issue(s) on the board"
-          + ("" if landed else " -- THE GAP REACHED NOBODY"))
+    print(f"intent coverage: {total - declared} of {total} installed job(s) undeclared; "
+          "log only, not filed to Linear (ASK-592)")
 
 
 def run_intent_check(dry_run, broken_labels=frozenset()):
@@ -762,11 +994,13 @@ def problems_to_ping(problems, state, now):
     older than the TTL (dedupe spam, but re-ping when failing -> not_loaded)."""
     due = []
     for label, kind, detail in problems:
-        # A deliberately paused job is never a ping. It is still returned by
-        # discover_problems so it prints and stays visible; it just does not
-        # reach the founder's phone. Silencing it here rather than dropping it
-        # earlier keeps "paused" auditable instead of invisible.
-        if kind == "paused":
+        # A deliberate pause is never a page, whether ordinary or still named
+        # as a ticket consumer. discover_problems() keeps both visible in the
+        # report (paused_consumer is the RED row). The phone stays quiet because
+        # exec_ticket_gate.consumer_verdict() routes new tickets to a live
+        # fallback: a documented pause with a resume date is not a 6-hourly
+        # failure, and paging it is the false-alarm scar above.
+        if kind in ("paused", "paused_consumer"):
             continue
         prev = state.get(label, {})
         kind_changed = prev.get("kind") != kind
@@ -814,6 +1048,46 @@ def record_pings(state, due, now, delivered):
     return True
 
 
+def publish_heartbeat_pauses(dry_run, run_cmd=None):
+    """Tell the GitHub heartbeat check which of its jobs are paused (ASK-592).
+
+    This job is the ONE writer of heartbeat.PAUSED_VAR: it already reads the pause
+    ledger and runs twice a day on the Mac. Before this, pausing linear-dor in
+    launchd-paused.txt opened a `missing` issue on GitHub 48h later (#1026), which
+    fleet-health copied into Linear (ASK-6591). Never raises: a watchdog that dies
+    over a publish stops watching launchd.
+    """
+    try:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("hb_pub", HERE / "heartbeat.py")
+        hb = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hb)
+        table = hb.load_table(hb.JOBS_FILE)
+        jobs = hb.paused_jobs(table, load_paused_labels())
+        if dry_run:
+            print(f"heartbeat pauses (dry run, not published): {', '.join(jobs) or 'none'}")
+            return
+        res = hb.publish_paused(table, load_paused_labels(),
+                                **({"run": run_cmd} if run_cmd else {}))
+        print(f"heartbeat pauses: {', '.join(jobs) or 'none'}; {res}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"heartbeat pauses NOT published: {exc}", file=sys.stderr)
+
+
+def close_recovered_tickets(dry_run):
+    """The other half of filing: a job back at exit 0 (or its declared verdict
+    exit) closes its own launchd-failing ticket (ASK-2551). Never fatal to the
+    watchdog. Its own function so a test stubs it like file_linear_findings."""
+    try:
+        closed = _fleet_health().close_recovered_launchd(
+            apply=not dry_run, filer="launchd-health-check.py")
+        print(f"{'[dry] would close' if dry_run else 'linear: closed'} on recovery "
+              f"{closed['closed']} (errors {closed['errors']})")
+    except Exception as exc:  # noqa: BLE001
+        print(f"recovery close skipped: {type(exc).__name__}", file=sys.stderr)
+
+
 def run(dry_run):
     problems = discover_problems()
 
@@ -825,6 +1099,10 @@ def run(dry_run):
     # already reported as broken.
     run_intent_check(dry_run, broken_labels=frozenset(
         label for label, kind, _ in problems if kind in ("failing", "not_loaded")))
+    publish_heartbeat_pauses(dry_run)
+    # BEFORE the early return too: a recovery is exactly the all-healthy state
+    # (PR #1201 round 1, minor 3: placed after it, it never ran on recovery).
+    close_recovered_tickets(dry_run)
 
     if not problems:
         if dry_run:

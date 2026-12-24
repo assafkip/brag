@@ -38,6 +38,12 @@
 #                   held issue must carry the mark converge reads, and a sixth
 #                   tick after the claim is a day old must run it once more.
 set -uo pipefail
+# NOT A BILLING TEST (ASK-4311). This suite stubs `claude` on PATH and tests its
+# own subject, so its runs take the plan path: KIPI_FLEET_API_KEYS=0 makes the
+# worker, the reviewer and the dispatcher call `env -u ANTHROPIC_API_KEY claude`
+# exactly as before the fleet door. The door has its own suites
+# (test_fleet_api_credit.py, test-dispatch-api-key-gate.sh, test-worker-usage-brake.sh).
+export KIPI_FLEET_API_KEYS=0
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 B="$HERE/env-halt-bounds"
@@ -45,7 +51,12 @@ PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
 bad() { FAIL=$((FAIL+1)); printf '  FAIL %s\n     %s\n' "$1" "${2:-}"; }
 
-run() { bash "$B/$1.sh" 2>&1 | grep -v 'Terminated'; }
+# KIPI_TARGET_REPO outranks KIPI_SKEL in the worker, and kipi-dispatch and
+# converge export it into every fleet build. A build that ran this suite passed
+# it to repro-codex-mute, and the worker cut sana/ask-813 as a worktree of the
+# real kipi-system inside a temp folder (2026-12-22). Each repro names its own
+# fixture repo through KIPI_SKEL, so the inherited value is dropped here.
+run() { env -u KIPI_TARGET_REPO bash "$B/$1.sh" 2>&1 | grep -v 'Terminated'; }
 
 echo "== one outage, one Linear comment"
 OUT="$(run repro-comment-spam2)"
@@ -336,6 +347,23 @@ else
   bad "a fresh epochless claim is not taken over" "held=$FH may-page=$FP"
 fi
 
+echo "== one ticket's failure holds that ticket only (ASK-3817)"
+# 2026-12-23: ASK-7570's failed second run claimed the outage for the machine, and ASK-7200,
+# ASK-6833 and ASK-6825 were skipped on an old note although nothing had failed for them.
+OWN="$(mktemp -d)"
+held() { ( . "$LIB"; unset ISSUE issue; [ "$1" = ISSUE ] && ISSUE="$2" || issue="$2"; env_alert_held "$OWN" 86400 ) && echo held || echo free; }
+( . "$LIB"; ISSUE=ASK-7570; env_alert_claim "$OWN" 86400 )
+( . "$LIB"; ISSUE=ASK-7825; env_alert_claim "$OWN" 86400 )
+H="$(held ISSUE ASK-7570) $(held ISSUE ASK-7825) $(held ISSUE ASK-7200) $(held issue ASK-6833)"
+if [ "$H" = "held held free free" ]; then
+  ok "a claim holds the two tickets whose own runs failed, and no other ticket"
+else
+  bad "a claim holds only the tickets that failed" "7570 7825 7200 6833 = $H, want held held free free"
+fi
+age_dir "$OWN/asked-by/ASK-7570" 3700
+[ "$(held ISSUE ASK-7570)" = free ] && ok "an hour later the failed ticket runs again" \
+  || bad "the ticket's own hold ends after an hour" "still held"
+
 echo "== round 11: a stale Codex note, a quoted 529, a takeover that nests"
 # Minor: a note from an outage that ended held the issue through a later,
 # unrelated Codex outage.
@@ -347,11 +375,15 @@ else
   bad "a stale Codex note is dropped" "sana-runs=${N:-?} (1 = held by an old outage's note)"
 fi
 # PR #421 round 14, minor: the hold wrote the ledger above the dry-run gate.
-if printf '%s\n' "$OUT" | grep -q '^=== dry run under a live claim wrote env_halt: no' \
-   && printf '%s\n' "$OUT" | grep -q '^=== dry run with no claim cleared the note: no'; then
+if grep -q '^=== dry run under a live claim wrote env_halt: no' <<<"$OUT" \
+   && grep -q '^=== dry run with no claim cleared the note: no' <<<"$OUT"; then
   ok "a dry run neither records env_halt for a held issue nor clears a stale note"
 else
-  bad "a dry run writes nothing to the ledger" "$(printf '%s\n' "$OUT" | grep '^=== dry run' | tr '\n' '|')"
+  # Evidence on the FAIL line itself (ASK-6627): this went red once in validate on
+  # PR #1204 (2026-12-15) and passed on rerun, and capability-gate keeps only the
+  # FAIL line, so the detail line below was lost. The repro now prints the ledger
+  # and the worker's own tail after each dry run; both ride here.
+  bad "a dry run writes nothing to the ledger [$(printf '%s\n' "$OUT" | grep -E '^=== (dry run|ledger after|worker tail)' | cut -c1-300 | tr '\n' '|')]" "full output: $(printf '%s\n' "$OUT" | tr '\n' '|' | cut -c1-1500)"
 fi
 # Minor: the 529 marker ended in `.*`. The real line is from the captured
 # fixture (limit-charges-2026-09-23.json, ASK-353/355); the prose variant keeps
@@ -423,7 +455,7 @@ echo "== the requeue tool reads a large merged worker without SIGPIPE"
 # large. Both directions, on a throwaway repo whose main holds the real worker:
 RQ="$(mktemp -d)"; RQS="$HERE/../redrive-unattempted.sh"
 rq_repo() {  # rq_repo <dir> <worker-file>
-  git init -q --bare "$1/origin.git"; git init -q "$1/skel"
+  git init -q --bare "$1/origin.git" && git -C "$1/origin.git" symbolic-ref HEAD refs/heads/main; git init -q "$1/skel"
   git -C "$1/skel" config user.email t@t; git -C "$1/skel" config user.name t
   mkdir -p "$1/skel/q-system/.q-system/scripts"; cp "$2" "$1/skel/q-system/.q-system/scripts/linear-worker.sh"
   git -C "$1/skel" add -A; git -C "$1/skel" commit -qm seed
@@ -503,7 +535,7 @@ else
 fi
 # PR #425 review, minor: the shipped default command had no coverage.
 if [ "$(row default)" = "default opus-calls=1 continued=1 parked=0 held=0 note-names-opus=1" ] \
-   && printf '%s\n' "$OUT" | grep -q '^default-argv: -p --model claude-opus-5 '; then
+   && grep -q '^default-argv: -p --model claude-opus-5 ' <<<"$OUT"; then
   ok "the default stand-in command is claude -p --model claude-opus-5, and it runs"
 else
   bad "the default stand-in command runs" "$(row default) | $(printf '%s\n' "$OUT" | grep '^default-argv')"

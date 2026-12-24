@@ -250,7 +250,31 @@ def writing_patterns() -> list[re.Pattern]:
     return [re.compile(p, re.IGNORECASE) for p in (pats or WRITING_FALLBACK)]
 
 
+def writing_intent(prompt: str) -> bool:
+    """The loader's guarded intent (regex_intent) when it loads, else the raw patterns.
+    why (#976 round 4): the raw patterns carry no code-noun guard, so "rewrite the migration script for
+    acme" was classed as writing here while the loader itself stayed quiet on it."""
+    loader = Path(__file__).resolve().parent / "voice-dna-loader.py"
+    try:
+        spec = importlib.util.spec_from_file_location("voice_dna_loader_intent", loader)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return bool(mod.regex_intent(prompt))
+    except Exception:  # noqa: BLE001 - an older loader without regex_intent: the raw patterns
+        return any(p.search(prompt) for p in writing_patterns())
+
+
 # ------------------------------------------------------------------ discovery
+
+def is_kipi_skeleton(root: Path) -> bool:
+    """True for the skeleton checkout itself, never for an instance.
+
+    The reader belongs to an instance's own store. Running it with the skeleton
+    root used to resolve q-system/ and read the skeleton's knowledge files.
+    """
+    return ((root / "instance-registry.json").is_file()
+            and (root / "q-system" / ".q-system" / "scripts" / "knowledge_supply.py").is_file())
+
 
 def find_qroot(root: Path) -> Path | None:
     """Same family of rule as kb-graph-guard.find_kb: an instance q-dir first,
@@ -646,7 +670,7 @@ def classify(prompt: str, entities: list[dict], capability_hits: list, now: dt.d
             return "temporal_event", window_for(m.group(1).casefold(), now)
         if PROMISE_RE.search(prompt):
             return "commitment", None
-        if any(p.search(prompt) for p in writing_patterns()):
+        if writing_intent(prompt):
             return "writing", None
         return "entity_lookup", None
     if capability_hits:
@@ -1956,11 +1980,19 @@ def _record_misses(qroot: Path, prompt: str, scan: str, truncated: bool,
 def supply(root: Path, prompt: str, *, session_id: str, now: dt.date | None = None,
            record: bool = True, deadline_s: float | None = None,
            recall_path: Path | None = None) -> dict | None:
+    # RETIRED 2026-10-30 (ASK-3400/ASK-3401): supply() no longer writes the session
+    # recall file. recall_path is accepted and ignored so callers and the
+    # no-write test (test_supply_never_writes_session_recall) can still aim at a
+    # file and prove it stays untouched. Scar: the old _record_recall ran per
+    # prompt fleet-wide for a consumer that wrote 0 outcomes; consulting's
+    # recall file hit 2.28 MB, rewritten whole on every prompt.
     t0 = time.time()
     t_deadline = t0 + (SUPPLY_DEADLINE_S if deadline_s is None else deadline_s)
     deadline_hit: dict | None = None
     root = Path(root)
     now = now or dt.date.today()
+    if is_kipi_skeleton(root):
+        return None
     qroot = find_qroot(root)
     if qroot is None:
         return None
@@ -2307,7 +2339,6 @@ def supply(root: Path, prompt: str, *, session_id: str, now: dt.date | None = No
     if record:
         append_bounded(receipts_path, receipt, RECEIPT_LEDGER_MAX_BYTES)
         _record_misses(qroot, prompt, scan, truncated, entities, ts, session_id, candidates_dropped)
-        _record_recall(bundle, session_id, recall_path)
     return bundle
 
 
@@ -2348,55 +2379,39 @@ def stores_cut_by_ceiling(all_items: list[dict], kept: list[dict]) -> list[str]:
     return sorted(had - have)
 
 
-def _record_recall(bundle: dict, session_id: str, recall_path: Path | None) -> None:
-    """Producer half of the memory outcome loop (knowledge-supply plan, Phase 2).
-    Each distinct source file this pass surfaced is recorded in the session
-    recall artifact, the same one memory-scores-surface.py writes, so the Stop
-    hook memory_autocapture.py can score it: useful if the model opened that
-    file this session, dead_end if it never touched it. That is the only proxy
-    for "the bundle was used" this repo has, and it needs no new mechanism. The
-    id prefix lets a consumer tell these rows from auto-memory rows. Best
-    effort: a recall write must never fail a supply pass."""
-    try:
-        spec = importlib.util.spec_from_file_location(
-            "session_recall", Path(__file__).resolve().parent / "session_recall.py")
-        sr = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(sr)
-        seen: dict[str, str] = {}
-        for it in bundle["items"]:
-            seen.setdefault(it["abs_src"], it["src"])
-        entries = [{"memory_id": f"knowledge-supply:{rel_src}", "source_file": abs_src}
-                   for abs_src, rel_src in seen.items()]
-        if entries:
-            sr.record_surfaced(entries, session_id=session_id, path=recall_path)
-    except Exception:
-        pass
-
-
 def _hash(text: str) -> str:
     import hashlib
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
-if __name__ == "__main__":  # manual probe: python3 knowledge_supply.py "<prompt>" [root]
-    root = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
-    prompt = sys.argv[1] if len(sys.argv) > 1 else ""
+def manual_probe(root: Path, prompt: str) -> int:
+    """Read-only manual probe. The skeleton refuses before diagnostics read it."""
     b = supply(root, prompt, session_id="manual", record=False)
     if b:
         print(render(b))
+        return 0
+    if is_kipi_skeleton(root):
+        print(f"(no supply) reason=skeleton_root root={root}")
+        return 0
+    # Say WHY, so a silent probe is never mistaken for a working one.
+    q = find_qroot(root)
+    if q is None:
+        print(f"(no supply) reason=no_qroot root={root}")
     else:
-        # Say WHY, so a silent probe is never mistaken for a working one.
-        q = find_qroot(root)
-        if q is None:
-            print(f"(no supply) reason=no_qroot root={root}")
+        m, mp = load_manifest(q, root)
+        if m is None:
+            print(f"(no supply) reason=manifest_missing qroot={q} looked_at={mp}")
         else:
-            m, mp = load_manifest(q, root)
-            if m is None:
-                print(f"(no supply) reason=manifest_missing qroot={q} looked_at={mp}")
-            else:
-                st, subs, pr = load_all_stores(q, root, m)
-                idx = build_index(st, subs)
-                ents = resolve_entities(prompt, idx, set(m.get("entity_kinds_that_fire_alone") or []))
-                print(f"(no supply) reason=no_entities_or_class qroot={q} index_size={len(idx)} "
-                      f"stores={[s['name'] for s in subs]} docs={sum(len(s['doc_files']) for s in [st] + subs)} "
-                      f"entities={[e['name'] for e in ents]} problems={pr}")
+            st, subs, pr = load_all_stores(q, root, m)
+            idx = build_index(st, subs)
+            ents = resolve_entities(prompt, idx, set(m.get("entity_kinds_that_fire_alone") or []))
+            print(f"(no supply) reason=no_entities_or_class qroot={q} index_size={len(idx)} "
+                  f"stores={[s['name'] for s in subs]} docs={sum(len(s['doc_files']) for s in [st] + subs)} "
+                  f"entities={[e['name'] for e in ents]} problems={pr}")
+    return 0
+
+
+if __name__ == "__main__":  # manual probe: python3 knowledge_supply.py "<prompt>" [root]
+    root = Path(sys.argv[2]) if len(sys.argv) > 2 else Path(os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    prompt = sys.argv[1] if len(sys.argv) > 1 else ""
+    manual_probe(root, prompt)

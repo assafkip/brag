@@ -44,6 +44,12 @@ THE RULES, strongest first
     R3  a relative path that is skeleton-managed and exists there -> the skeleton
     --  no rule fires, or two paths name two different rows       -> UNROUTABLE
 
+A PROJECT TICKET ON SHARED FILES MOVES (ASK-7405). On 2026-12-23, 19 files built and
+merged inside project repos sat on paths the sync owns: the next sync would have put the
+old file back, and hooks and the worker run kipi-system's copy, so none of that work ever
+ran. A ticket whose files are all shared is moved here before a worker builds it. One that
+also names the project's own files stays, and is named in `split_between_repos`.
+
 R3 asks `kipi-update.sh` which subtrees an INSTANCE owns, rather than holding its
 own copy of that list. `q-system/my-project/` and `q-system/canonical/` are
 authored per instance, so a path inside one names no repo; everything else under
@@ -77,6 +83,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import importlib.util
 import json
 import os
@@ -130,11 +137,18 @@ JOB_INFLOW_PREFIXES = ("fleet-health/", "job-migration/")
 # review, major). 50 is a page, not a guarantee: `pageInfo.hasNextPage` rides
 # along so a truncated read can be named rather than mistaken for "unmarked".
 COMMENT_PAGE = 50
+# `recentComments` is the NEWEST page, read beside the oldest one (ASK-6627, sp-eb7e722f).
+# linear-sync.py's verdict close leaves its record on the board only, so on a ticket with
+# more than 50 comments the record sits past `first:50` and undone() could not see it: the
+# nightly pass re-canceled a reopened close. A record is the newest comment when written, so it
+# is normally on this page. One buried under 50 later comments is on neither page: that gap is
+# named (hasNextPage) and not closed here (PR #1042 review, minor 3).
 BOARD_QUERY = """query($t:ID!,$a:String){issues(filter:{team:{id:{eq:$t}}},first:250,after:$a){
  nodes{id identifier title description state{name type} project{name}
        labels{nodes{id name}}
-       comments(first:%d){nodes{body} pageInfo{hasNextPage}}}
- pageInfo{hasNextPage endCursor}}}""" % COMMENT_PAGE
+       comments(first:%d){nodes{id body} pageInfo{hasNextPage}}
+       recentComments: comments(last:%d){nodes{id body}}}
+ pageInfo{hasNextPage endCursor}}}""" % (COMMENT_PAGE, COMMENT_PAGE)
 TEAM_QUERY = 'query($k:String!){teams(filter:{key:{eq:$k}}){nodes{id}}}'
 PROJECTS_QUERY = """query($t:String!){team(id:$t){projects(first:250){nodes{id name}}}}"""
 TEAM_LABELS_QUERY = """query($t:String!){team(id:$t){labels(first:250){nodes{id name}}}}"""
@@ -179,6 +193,7 @@ class RoutingFacts:
     instance_owned: list           # subtrees an instance authors, relative to q-system/
     skeleton_project: str
     skeleton_path: str
+    repo_routes: dict = dataclasses.field(default_factory=dict)   # repo alias -> board project
 
     @classmethod
     def load(cls, registry_path: str, updater_path: str | None = None) -> "RoutingFacts":
@@ -205,7 +220,8 @@ class RoutingFacts:
         # An empty owned-list is UNKNOWN, not "nothing is instance-owned": R3
         # would then claim every path under q-system/ for the skeleton.
         return cls(bool(rows) and bool(owned), rows,
-                   owned, linear_registry.linear_project(skel_row or {}), skel_path)
+                   owned, linear_registry.linear_project(skel_row or {}), skel_path,
+                   linear_registry.repo_routes(reg))
 
 
 # ---------------------------------------------------------------------------
@@ -248,10 +264,29 @@ def is_job_inflow(issue: dict) -> bool:
     return False
 
 
-def _comment_bodies(issue: dict) -> tuple:
+def merged_comments(issue: dict) -> tuple:
+    """(nodes oldest-first with no repeat, truncated): the first page and the newest page as one thread.
+
+    PR #1042 review round 2: the two pages OVERLAP on a ticket of 51 to 99 comments and are
+    the same list on one under 50, so concatenating them counted a record twice and called a
+    fully read thread truncated. Nodes carry their id, so a repeat is dropped by id. The
+    thread is whole when the first page says nothing follows, or when the newest page reaches
+    back into the first (an id on both). Adjacent pages (exactly 100) cannot be told from a
+    gap without a count, so they stay `truncated`, the conservative answer.
+    """
     node = issue.get("comments") or {}
-    return (tuple((n.get("body") or "") for n in (node.get("nodes") or [])),
-            bool((node.get("pageInfo") or {}).get("hasNextPage")))
+    first = list(node.get("nodes") or [])
+    recent = list((issue.get("recentComments") or {}).get("nodes") or [])
+    more = bool((node.get("pageInfo") or {}).get("hasNextPage"))
+    seen = {n.get("id") for n in first if n.get("id")}
+    tail = [n for n in recent if not (n.get("id") and n.get("id") in seen)]
+    overlapped = len(tail) < len(recent)
+    return first + tail, more and not overlapped
+
+
+def _comment_bodies(issue: dict) -> tuple:
+    nodes, truncated = merged_comments(issue)
+    return tuple((n.get("body") or "") for n in nodes), truncated
 
 
 def is_marked_unroutable(issue: dict) -> bool:
@@ -287,12 +322,15 @@ def mark_read_incomplete(issue: dict) -> bool:
 
 
 def is_pending(issue: dict) -> bool:
-    """Carries a DoR, is open and unheld, and still cannot be picked up.
+    """Open, unheld, and cannot be picked up for a reason a ROUTER can fix.
 
-    The population `ready()` refuses for a reason a ROUTER can fix: a missing
-    project or a missing owner label. An issue whose project simply names no
-    checkout is the sibling check's population
-    (`linear-route-reachability-check.py`), not this one.
+    Two populations. A ticket WITH a DoR that lacks a project or the owner label
+    (the original ASK-1887 class). And, since ASK-3959, ANY ticket with no project
+    at all, DoR or not, fleet alert or not: measured 2026-11-08, 351 open owner:sana
+    tickets had no project and only 13 carried a DoR, because agents file through
+    the Linear MCP and no fleet chokepoint stamps them. The drafter skips a ticket
+    with no project and the alert lane refuses one, so without a project here it
+    has no consumer at all.
     """
     labels = labels_of(issue)
     if FOUNDER_LABEL in labels:
@@ -301,11 +339,9 @@ def is_pending(issue: dict) -> bool:
         return False
     if (issue.get("state") or {}).get("type") not in OPEN_STATE_TYPES:
         return False
-    if "Definition of Ready" not in (issue.get("description") or ""):
-        return False
-    if is_fleet_alert(issue):
-        return False
-    return not project_of(issue) or OWNER_LABEL not in labels
+    if "Definition of Ready" in (issue.get("description") or "") and not is_fleet_alert(issue):
+        return not project_of(issue) or OWNER_LABEL not in labels
+    return not project_of(issue)
 
 
 # ---------------------------------------------------------------------------
@@ -419,6 +455,94 @@ def _match_skeleton(path: str, facts: RoutingFacts):
     return facts.skeleton_project
 
 
+_CLAUDE_MD = re.compile(r"\.claude/(agents|output-styles|rules)/[^/]+\.md")
+
+
+@functools.lru_cache(maxsize=1)
+def _change_size():
+    """change-size.py's is_synced: the one list of paths the sync writes."""
+    spec = importlib.util.spec_from_file_location("change_size_for_route", HERE / "change-size.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def label_ids_of(issue: dict) -> list:
+    return sorted({n["id"] for n in ((issue.get("labels") or {}).get("nodes") or []) if n.get("id")})
+
+
+def built_in(issue: dict, facts: RoutingFacts):
+    """The project whose worker takes the ticket. A Repo: line in the text beats the board
+    (ASK-5296), so a move that left the line alone moved nothing (PR #1629 round 1)."""
+    return linear_registry.route_project(issue.get("description"), project_of(issue), facts.repo_routes)
+
+
+def shared_files(issue: dict, facts: RoutingFacts) -> tuple:
+    """(shared, own): what the ticket's files are, for an open ticket of a project.
+
+    Shared: the sync writes that path, and kipi-system has it. A folder counts: ASK-7654 named
+    only q-system/lessons/, and its builder then edited a shared hook. A new file goes with
+    the shared ones, except one the project already holds outside a shipped plugin, which
+    the sync leaves alone."""
+    current, labels = built_in(issue, facts), labels_of(issue)
+    row = facts.rows_by_project.get(current)
+    desc = issue.get("description") or ""
+    if (not facts.ok or not row or current == facts.skeleton_project
+            or FOUNDER_LABEL in labels or any(h in labels for h in HELD_LABELS)
+            or (issue.get("state") or {}).get("type") not in OPEN_STATE_TYPES
+            or "Definition of Ready" not in desc):
+        return [], []
+    shared, new, own = [], [], []
+    for path in dor_file_paths(desc):
+        full = os.path.realpath(_expand(path))
+        for root in (row["path"], facts.skeleton_path):
+            if os.path.isabs(_expand(path)) and full.startswith(os.path.realpath(root) + os.sep):
+                path = os.path.relpath(full, os.path.realpath(root))
+        there, here = (os.path.join(root, path) for root in (facts.skeleton_path, row["path"]))
+        synced = path != "q-system/" and _change_size().is_synced(path)
+        if (synced or _CLAUDE_MD.fullmatch(path)) and os.path.exists(there):
+            shared.append(path)
+        elif synced and (path.startswith("plugins/") or not os.path.exists(here)):
+            new.append(path)
+        else:
+            own.append(path)
+    return (shared + new, own) if shared else ([], own + new)
+
+
+def with_repo_line(description: str, repo: str) -> str:
+    """The text with its Repo: line naming `repo`; every other line as it was."""
+    lines = (description or "").splitlines()
+    for n, line in enumerate(lines):
+        if linear_registry.repo_line(line):
+            lines[n] = re.match(r"\s*(?:[-*]\s+)?", line).group() + f"Repo: {repo}"
+            break
+    return "\n".join(lines)
+
+
+def has_worker_tree(issue: dict) -> bool:
+    """linear-worker.sh reuses this tree by the ticket's number and does not compare its repo,
+    so a moved ticket would be built in the old repo (ASK-7933)."""
+    state = os.environ.get("KIPI_STATE_DIR") or os.path.expanduser("~/.config/kipi")
+    return os.path.isdir(os.path.join(state, "worktrees", (issue.get("identifier") or "-").lower()))
+
+
+def move_row(issue: dict, facts: RoutingFacts) -> dict | None:
+    """The row that moves a ticket on shared files to kipi-system, or None."""
+    shared, own = shared_files(issue, facts)
+    if not shared or own:
+        return None
+    return {
+        "id": issue.get("id"), "identifier": issue.get("identifier"),
+        "title": issue.get("title") or "", "project": project_of(issue),
+        "set_project": facts.skeleton_project, "add_label": None,
+        "mark_unroutable": False, "mark_unknown": False, "rule": "shared-files",
+        "reason": "every file it names is one the fleet sync writes: " + ", ".join(shared[:5]),
+        "not_on_board": None, "label_ids": [], "moved_from": built_in(issue, facts),
+        "repo_line": bool(linear_registry.repo_line(issue.get("description"))),
+    }
+
+
 def _route_one(path: str, facts: RoutingFacts) -> Decision:
     if os.path.isabs(_expand(path)):
         hit = _match_absolute(path, facts)
@@ -438,22 +562,31 @@ def _route_one(path: str, facts: RoutingFacts) -> Decision:
     return Decision(None, None, f"no rule fired for {path}")
 
 
-def route_paths(paths: list, facts: RoutingFacts) -> Decision:
-    """One decision for the whole **Files:** list. Disagreement refuses."""
+def route_paths(paths: list, facts: RoutingFacts, source: str = "the DoR",
+                rules: tuple = ("R1", "R2", "R3")) -> Decision:
+    """One decision for a list of paths. Disagreement refuses.
+
+    `rules` narrows which rules may route (PR #675 review, major): in a ticket
+    with no DoR, R3 is too weak. Generic root names and every kipi-update-shipped
+    path exist in EVERY instance, so "skeleton-managed and present" says nothing
+    about which repo the ticket is for. Free text routes on R1 and R2 only.
+    """
     if not facts.ok:
         return Decision(None, None,
                         "UNKNOWN: instance-registry.json or kipi-update.sh could "
                         "not be read; nothing classified")
     if not paths:
-        return Decision(None, None, "the DoR names no files")
+        return Decision(None, None, f"{source} names no files")
     hits, misses = [], []
     for path in paths:
         decision = _route_one(path, facts)
+        if decision.project and decision.rule not in rules:
+            decision = Decision(None, None, f"{path} matched only {decision.rule}, which {source} cannot route on")
         (hits if decision.project else misses).append(decision)
     named = sorted({d.project for d in hits})
     if len(named) > 1:
         return Decision(None, None,
-                        "the DoR's files disagree: " + ", ".join(named))
+                        f"{source}'s files disagree: " + ", ".join(named))
     if named:
         return hits[0]
     return misses[0] if misses else Decision(None, None, "no path resolved")
@@ -463,14 +596,95 @@ def route_paths(paths: list, facts: RoutingFacts) -> Decision:
 # the plan
 # ---------------------------------------------------------------------------
 
-def plan_actions(issues: list, facts: RoutingFacts) -> list:
-    """One row per pending issue: what a run WOULD write, and why. Pure."""
+_TITLE_LABEL = re.compile(r"^\[([^\]]+)\]")
+
+
+def text_file_paths(description: str) -> list:
+    """Backticked path tokens anywhere in a ticket with NO DoR (ASK-3959).
+
+    Wider than dor_file_paths, which stays bounded to **Files:** for a DoR
+    ticket, so the rules that may route on them are narrower: R1 (an absolute
+    path inside a checkout) and R2 (an instance's own q-dir prefix), never R3.
+    route_paths still refuses when two paths disagree.
+    """
+    return [t.strip() for t in _BACKTICKED.findall(description or "") if _looks_like_a_path(t)]
+
+
+def title_project(issue: dict, facts: RoutingFacts):
+    """The project the filer's own `[label]` title prefix names, or None.
+
+    Matched to a board project name, or to the basename of that project's
+    checkout (alert-to-linear.py labels by checkout directory). Never a guess:
+    an unknown label is None.
+    """
+    m = _TITLE_LABEL.match((issue.get("title") or "").strip())
+    if not m:
+        return None
+    label = m.group(1).strip().lower()
+    for proj, row in (facts.rows_by_project or {}).items():
+        base = os.path.basename(os.path.normpath(_expand(row.get("path") or ""))).lower()
+        if label in (proj.lower(), base):
+            return proj
+    skel = os.path.basename(os.path.normpath(_expand(facts.skeleton_path or ""))).lower()
+    if facts.skeleton_project and label in (facts.skeleton_project.lower(), skel):
+        return facts.skeleton_project
+    return None
+
+
+def evidence_decision(issue: dict, facts: RoutingFacts) -> Decision:
+    """The route for one pending issue, from the evidence its own text carries."""
+    desc = issue.get("description") or ""
+    if "Definition of Ready" in desc and not is_fleet_alert(issue):
+        return route_paths(dor_file_paths(desc), facts)
+    tp = title_project(issue, facts)
+    # A fleet alert's body is a raw alert line that may name any repo's files,
+    # so it routes on the filer's own label only.
+    d = Decision(None, None, "a fleet alert routes on its title label only") if is_fleet_alert(issue) \
+        else route_paths(text_file_paths(desc), facts, source="the text", rules=("R1", "R2"))
+    if tp and d.project and tp != d.project:
+        return Decision(None, None, f"the title label names {tp} and the text's paths name {d.project}")
+    if d.project:
+        return Decision(d.project, d.rule, d.reason)
+    if tp:
+        return Decision(tp, "title", f"no DoR; the title's own label names {tp}")
+    return d
+
+
+def plan_actions(issues: list, facts: RoutingFacts, board_projects: set | None = None) -> list:
+    """One row per pending issue: what a run WOULD write, and why. Pure.
+
+    `board_projects`, when given, is the board's project names (lowercased). A
+    route naming a project the board does not have is REFUSED HERE, before it can
+    take a write slot (ASK-4089): measured on the router's first real run, a
+    `[label]` naming a registry row with no board project failed its write every
+    night and spent 1 of the 10 slots. The ticket stays unrouted, and
+    linear-triage-health.py raises the board gap as a named breach.
+    """
     rows = []
     for issue in issues:
+        move = move_row(issue, facts)
+        if move:
+            # Before the pending rules: they would give the ticket an owner where it stands,
+            # and a worker would build it there. With an old tree it waits, unowned.
+            if is_pending(issue) and not is_job_inflow(issue):
+                move.update(add_label=OWNER_LABEL, label_ids=label_ids_of(issue))
+            if not has_worker_tree(issue):
+                rows.append(move)
+            continue
         if not is_pending(issue):
             continue
-        decision = route_paths(dor_file_paths(issue.get("description")), facts)
+        decision = evidence_decision(issue, facts)
         current = project_of(issue)
+        off_board = None
+        # Only a route that WOULD be written is checked: a ticket that already has
+        # a project never gets set_project, so its evidence naming an off-board
+        # project refuses nothing (PR #679 review, minor 2).
+        if (decision.project and not current and board_projects is not None
+                and decision.project.lower() not in board_projects):
+            off_board = decision.project
+            decision = Decision(None, None,
+                                f"the evidence names {off_board!r}, which is not a project on the "
+                                "board; linear-triage-health.py files the board gap as an alert")
         labels = labels_of(issue)
         set_project = decision.project if (not current and decision.project) else None
         will_have_project = bool(current or set_project)
@@ -487,15 +701,26 @@ def plan_actions(issues: list, facts: RoutingFacts) -> list:
             "project": current,
             "set_project": set_project,
             "add_label": add_label,
+            # The route-unknown comment stays for the DoR class only. The no-DoR
+            # class (ASK-3959) is hundreds of tickets, and a comment nobody reads
+            # is not a consumer; what stays unrouted goes to the model decision.
+            # Not for an off-board route either: that ticket IS routable, and the
+            # comment would tell its reader the DoR is the problem when the board is.
+            # It would also spend the write slot ASK-4089 exists to save.
             "mark_unroutable": bool(not will_have_project
+                                    and not off_board
+                                    and "Definition of Ready" in (issue.get("description") or "")
+                                    and not is_fleet_alert(issue)
                                     and not is_marked_unroutable(issue)),
+            # Not for an off-board route: this meter means "the comment page ran
+            # out", and an off-board ticket's problem is the board (PR #679, minor 3).
             "mark_unknown": bool(not will_have_project
+                                 and not off_board
                                  and mark_read_incomplete(issue)),
             "rule": decision.rule,
             "reason": decision.reason,
-            "label_ids": sorted({n["id"] for n in
-                                 ((issue.get("labels") or {}).get("nodes") or [])
-                                 if n.get("id")}),
+            "not_on_board": off_board,
+            "label_ids": label_ids_of(issue),
         })
     return rows
 
@@ -505,9 +730,12 @@ def rows_with_work(rows: list) -> list:
             if r["set_project"] or r["add_label"] or r["mark_unroutable"]]
 
 
-def measure(issues: list, facts: RoutingFacts) -> dict:
-    rows = plan_actions(issues, facts)
+def measure(issues: list, facts: RoutingFacts, board_projects: set | None = None) -> dict:
+    planned = plan_actions(issues, facts, board_projects)
+    rows = [r for r in planned if not r.get("moved_from")]
     routable = [r for r in rows if r["set_project"] or r["project"]]
+    refused = [{"id": r["identifier"], "project": r["not_on_board"]}
+               for r in rows if r["not_on_board"]]
     return {
         "registry_ok": facts.ok,
         "pending": len(rows),
@@ -516,7 +744,23 @@ def measure(issues: list, facts: RoutingFacts) -> dict:
         # Named on purpose: these tickets were skipped because their comment page
         # ran out, not because they are fine. An unnamed skip is a silent one.
         "mark_unknown": sum(1 for r in rows if r["mark_unknown"]),
-        "with_work": len(rows_with_work(rows)),
+        # Routes refused because the named project is not on the board (ASK-4089).
+        # Each row names the ticket AND the name, so the nightly log says which
+        # registry row lacks a board project, not only that one does.
+        "not_on_board": len(refused),
+        "not_on_board_ids": refused,
+        # The report lines travel in the JSON so linear-triage-health.py prints
+        # the same text without importing this file (it runs it as a subprocess).
+        "not_on_board_lines": not_on_board_lines(refused),
+        # 0 refused is also what a check that never ran reports. Saying which is
+        # the difference between a pass and silence (PR #679 review r2, minor).
+        "board_check_ran": board_projects is not None,
+        "with_work": len(rows_with_work(planned)),
+        "moved_to_skeleton": [r["identifier"] for r in planned if r.get("moved_from")],
+        # Named, not written: a rule cannot split a ticket. The review refuses its shared half.
+        "split_between_repos": [i.get("identifier") for i in issues if all(shared_files(i, facts))],
+        "waits_for_old_tree": [i.get("identifier") for i in issues
+                               if move_row(i, facts) and has_worker_tree(i)],
         "by_rule": {rule: sum(1 for r in rows if r["rule"] == rule)
                     for rule in sorted({r["rule"] for r in rows if r["rule"]})},
     }
@@ -601,12 +845,29 @@ def apply_row(sync, row: dict, projects: dict, labels: dict) -> list:
         if not pid:
             raise WriteRefused("no-such-project",
                                f"no board project named {row['set_project']!r}")
-        res = (sync.graphql(ISSUE_UPDATE, {"id": row["id"],
-                                           "input": {"projectId": pid}}) or {})
+        change = {"projectId": pid}
+        if row.get("repo_line"):
+            # Read again here: the plan's copy would write over an edit made since.
+            now = sync.graphql("query($id:String!){issue(id:$id){description}}", {"id": row["id"]}) or {}
+            change["description"] = with_repo_line((now.get("issue") or {}).get("description"),
+                                                   row["set_project"])
+            if not change["description"]:
+                raise WriteRefused("linear-refused-project", f"no text read for {row['identifier']}")
+        res = (sync.graphql(ISSUE_UPDATE, {"id": row["id"], "input": change}) or {})
         if not (res.get("issueUpdate") or {}).get("success"):
             raise WriteRefused("linear-refused-project",
                                f"issueUpdate(project) refused for {row['identifier']}")
         done.append(f"project={row['set_project']}")
+        if row.get("moved_from"):
+            res = (sync.graphql(COMMENT_CREATE, {"input": {"issueId": row["id"], "body": (
+                f"Moved from {row['moved_from']} to {row['set_project']}: {row['reason']}.\n\n"
+                f"Built in {row['moved_from']}, the change would be lost at the next sync, and the "
+                f"fleet's hooks would not run it. Build it in {row['set_project']}; the sync carries "
+                f"it to every project.")}}) or {})
+            if not (res.get("commentCreate") or {}).get("success"):
+                raise WriteRefused("linear-refused-comment",
+                                   f"commentCreate refused for {row['identifier']}")
+            done.append("said-why")
     if row["add_label"]:
         lid = labels.get(row["add_label"].lower())
         if not lid:
@@ -632,15 +893,38 @@ def apply_row(sync, row: dict, projects: dict, labels: dict) -> list:
     return done
 
 
+def not_on_board_lines(refused: list, sample: int = 3) -> list:
+    """One line per refused PROJECT, not per ticket: the count is bounded by the
+    registry rows, so 60 off-board tickets cannot become 60 log lines twice over
+    (PR #679 review, nit). Shared with linear-triage-health.py's report."""
+    by_project: dict = {}
+    for off in refused:
+        by_project.setdefault(off.get("project") or "?", []).append(off.get("id") or "?")
+    out = []
+    for project in sorted(by_project):
+        ids = by_project[project]
+        eg = ", ".join(ids[:sample]) + (", ..." if len(ids) > sample else "")
+        out.append(f"route refused: {project!r} is not a project on the board, so no "
+                   f"project write for {len(ids)} ticket(s) ({eg})")
+    return out
+
+
 def render(m: dict, rows: list) -> str:
     if not m["registry_ok"]:
         return ("linear-route: UNKNOWN -- instance-registry.json or kipi-update.sh "
                 "could not be read. Nothing classified; this is not a pass.")
-    lines = [f"linear-route: {m['pending']} pending (DoR, unheld, not pickable); "
+    lines = [f"linear-route: {m['pending']} pending (unheld, not pickable: no project, or a DoR with no owner); "
              f"{m['routable']} routable, {m['unroutable']} unroutable, "
              f"{m['with_work']} with a write to make."]
     if m["by_rule"]:
         lines.append("  routed by: " + ", ".join(f"{k}={v}" for k, v in m["by_rule"].items()))
+    for line in m.get("not_on_board_lines", []):
+        lines.append("  " + line)
+    if m.get("split_between_repos"):
+        lines.append("  names shared files and the project's own: " + ", ".join(m["split_between_repos"]))
+    if m.get("waits_for_old_tree"):
+        lines.append("  belongs in kipi-system, not moved while its old worker tree stands: "
+                     + ", ".join(m["waits_for_old_tree"]))
     for row in rows_with_work(rows):
         acts = [a for a in (
             f"project={row['set_project']}" if row["set_project"] else "",
@@ -687,12 +971,27 @@ def main(argv: list) -> int:
         print(f"board walk failed ({exc}); nothing measured", file=sys.stderr)
         return EXIT_INCOMPLETE
 
-    rows = plan_actions(issues, facts)
-    m = measure(issues, facts)
+    # The board's projects, read BEFORE the plan, dry run too, so a route naming
+    # a project the board lacks is refused in the plan and counted in the report
+    # (ASK-4089). A dry run with an unreadable list runs with the check off. An
+    # --apply run re-raises, as it did before this check moved up: with no list
+    # every project write would fail as no-such-project, and the caller would
+    # read a board problem that is really a read problem.
+    projects, board = {}, None
+    if facts.ok:
+        try:
+            projects = _name_id_map(sync, PROJECTS_QUERY, team_id, "projects")
+            board = set(projects)
+        except Exception as exc:  # noqa: BLE001
+            if args.apply:
+                raise
+            print(f"project list unreadable ({exc}); the board-name check is off this run",
+                  file=sys.stderr)
+    rows = plan_actions(issues, facts, board)
+    m = measure(issues, facts, board)
 
     written, failed = [], []
     if args.apply and facts.ok:
-        projects = _name_id_map(sync, PROJECTS_QUERY, team_id, "projects")
         labels = _name_id_map(sync, TEAM_LABELS_QUERY, team_id, "labels")
         for row in select_to_write(rows_with_work(rows), args.limit):
             try:

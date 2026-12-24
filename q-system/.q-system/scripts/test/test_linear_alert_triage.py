@@ -706,8 +706,12 @@ def alert(ident, project="kipi-system", labels=("owner:sana", "needs-triage"),
           created="2026-08-01T00:00:00Z", desc=None):
     return {"id": f"uuid-{ident}", "identifier": ident, "title": f"alert {ident}",
             "url": "", "createdAt": created,
+            # ONE MESSAGE PER IDENT (ASK-3823): the pre-pass closes an older alert
+            # whose message repeats a newer one, so a shared message would turn
+            # every multi-alert fixture into duplicates before the model ran.
             "description": desc if desc is not None
-            else ALERT_DESC.replace("6f1a2b3c4d5e", f"fp-{ident}"),
+            else ALERT_DESC.replace("6f1a2b3c4d5e", f"fp-{ident}")
+                           .replace("is still live\n", f"is still live ({ident})\n"),
             "state": {"name": "Backlog", "type": "backlog"},
             "project": {"name": project} if project else None,
             "labels": {"nodes": [{"id": f"lid-{n}", "name": n} for n in labels]}}
@@ -731,6 +735,10 @@ class Board:
         self.issues = {i["identifier"]: i for i in issues}
         self.team_labels = {n: f"lid-{n}" for n in team_labels}
         self.comments = {}
+        # createdAt per comment, parallel to self.comments (ASK-4014: the hold's
+        # exit orders comments). A comment seeded without a time reads as `now`.
+        self.comment_at = {}
+        self.now = "2026-11-08T03:00:00Z"
         self.calls = []
         self.before = {}
         self.comment_ok = comment_ok
@@ -776,11 +784,15 @@ class Board:
             if self.comment_ok:
                 self.comments.setdefault(v["input"]["issueId"], []).append(
                     v["input"]["body"])
+                self.comment_at.setdefault(v["input"]["issueId"], []).append(self.now)
             return {"commentCreate": {"success": self.comment_ok}}
         if "comments(first" in q:
             i = self._find(v["id"])
+            bodies = self.comments.get(i["id"], [])
+            times = self.comment_at.get(i["id"], [])
             return {"issue": {"comments": {"nodes": [
-                {"body": b} for b in self.comments.get(i["id"], [])]}}}
+                {"body": b, "createdAt": times[n] if n < len(times) else self.now}
+                for n, b in enumerate(bodies)]}}}
         if "issueUpdate" in q:
             return self._update(v)
         if "issues(" in q:
@@ -856,7 +868,8 @@ class TestD1LaneHasAScheduledCaller(unittest.TestCase):
         self.assertIn("alert-triage run", cmd)
         self.assertIn("--apply", cmd)
         self.assertEqual(d["Label"], path.stem, "label and filename disagree")
-        self.assertIn("StartCalendarInterval", d)
+        self.assertNotIn("StartCalendarInterval", d)
+        self.assertEqual(d["StartInterval"], 7200)
 
     def test_the_template_is_portable(self):
         """install-plist.sh materializes __KIPI_REPO__/__HOME__; a hardcoded home
@@ -869,6 +882,15 @@ class TestD1LaneHasAScheduledCaller(unittest.TestCase):
     def test_the_cli_parses_the_scheduled_command(self):
         a = triage.build_parser().parse_args(["run", "--limit", "8", "--apply"])
         self.assertEqual((a.verb, a.limit, a.apply), ("run", 8, True))
+
+    def test_the_nightly_limit_is_d1s_number(self):
+        """ASK-3964, D1 of the stuck-work synthesis 2026-11-07: 60 a night while a
+        pass is healthy, else 8. Pinned so that changing it is a decision with a
+        reason (edit D1 and this test together), never a drift."""
+        _, _, cmd = lane_plists()[0]
+        m = re.search(r"--limit (\d+)", cmd)
+        self.assertIsNotNone(m, cmd)
+        self.assertEqual(int(m.group(1)), 60, cmd)
 
 
 class TestD2HoldHasNoneOfClosesOldDefects(unittest.TestCase):
@@ -1040,11 +1062,12 @@ class TestD7TheModelGetsNoTools(unittest.TestCase):
     def _call(self, stdout="HOLD\nnot scoped", rc=0, env=None):
         seen = {}
 
+        # The stand-in sits at the fleet door, where the call now goes (ASK-4311).
         def fake_run(argv, **kw):
             seen["argv"], seen["kw"] = list(argv), kw
             return subprocess.CompletedProcess(argv, rc, stdout=stdout, stderr="")
         with patch.object(triage, "claude_binary", lambda: "claude"), \
-             patch.object(triage.subprocess, "run", fake_run), \
+             patch.object(triage.fleet_door, "run", fake_run), \
              patch.dict(triage.os.environ, env or {}):
             result = triage.decide(alert("ASK-1"))
         return seen, result
@@ -1082,6 +1105,35 @@ class TestD7TheModelGetsNoTools(unittest.TestCase):
         self.assertTrue(cwd, "no cwd: the model inherits the repo and its settings")
         self.assertFalse(str(Path(cwd).resolve()).startswith(
             str(SCRIPTS.parent.parent.parent.resolve())))
+
+    def test_the_call_bills_the_fleet_key_through_the_door(self):
+        """ASK-4311: a decide() that spawned claude itself would bypass the
+        stand-in above, so `seen` would be empty and this goes red."""
+        seen = self._call()[0]
+        self.assertEqual(seen["kw"].get("actor"), triage.DOOR_ACTOR)
+        self.assertEqual(seen["argv"][:2], ["claude", "-p"])
+
+    def test_a_refused_door_is_no_decision(self):
+        """Exit 4 is the door refusing (no key, or paused): a failed call, never
+        a verdict, and never a quiet fallback to the plan."""
+        self.assertIsNone(self._call(stdout="", rc=4)[1])
+
+    def test_a_refused_door_names_the_door_not_the_answer(self):
+        """PR #736 review round 1: the refusal read as "answer outside the
+        contract", which blames the model for an empty credit."""
+        import contextlib
+        import io
+
+        def refused(argv, **kw):
+            return subprocess.CompletedProcess(
+                argv, 4, stdout="", stderr="fleet_api_key: no key for slot 1; refusing\n")
+        err = io.StringIO()
+        with patch.object(triage, "claude_binary", lambda: "claude"), \
+             patch.object(triage.fleet_door, "run", refused), \
+             contextlib.redirect_stderr(err):
+            self.assertIsNone(triage.decide(alert("ASK-1")))
+        self.assertIn(triage.fleet_door.REFUSED, err.getvalue())
+        self.assertNotIn("outside the contract", err.getvalue())
 
     def test_a_failed_call_is_no_decision(self):
         self.assertIsNone(self._call(rc=1)[1])
@@ -1190,6 +1242,1092 @@ class TestLaneBookkeeping(unittest.TestCase):
         out = triage.do_promote(b, b.reread("ASK-1"), DOR, "by hand", True)
         self.assertTrue(out.wrote, out.line)
         self.assertNotIn(triage.HELD_LABEL, b.labels_of("ASK-1"))
+
+
+# ---------------------------------------------------------------------------
+# ASK-3823 part 1: the lane finds claude under launchd. alert_triage_mutants.py
+# reverts each half of the fix and shows this class going RED.
+# ---------------------------------------------------------------------------
+import stat
+import tempfile
+
+
+def _fake_claude(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    return str(path)
+
+
+class TestB1ClaudeIsFoundUnderLaunchd(unittest.TestCase):
+    """15 passes logged "no working claude binary": launchd had no PATH, and the
+    real binary at ~/.local/bin/claude was not a candidate."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="alert-triage-b1-")
+        self.home = Path(self.tmp.name) / "home"
+        self.empty = Path(self.tmp.name) / "empty-path"
+        self.empty.mkdir(parents=True)
+        self.home.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _resolve(self, extra_env=None, login=None):
+        env = {"HOME": str(self.home), "PATH": str(self.empty)}
+        env.update(extra_env or {})
+        with patch.dict(triage.os.environ, env, clear=True), \
+             patch.object(triage, "login_shell_claude", lambda: login):
+            return triage.claude_binary()
+
+    def test_local_bin_is_found_with_no_path_at_all(self):
+        want = _fake_claude(self.home / ".local" / "bin" / "claude")
+        self.assertEqual(self._resolve(), want)
+
+    def test_negative_control_nothing_installed_is_none(self):
+        self.assertIsNone(self._resolve())
+
+    def test_kipi_claude_bin_still_wins(self):
+        _fake_claude(self.home / ".local" / "bin" / "claude")
+        pinned = _fake_claude(Path(self.tmp.name) / "pinned" / "claude")
+        self.assertEqual(self._resolve({"KIPI_CLAUDE_BIN": pinned}), pinned)
+
+    def test_the_login_shell_is_the_last_resort(self):
+        found = _fake_claude(Path(self.tmp.name) / "elsewhere" / "claude")
+        self.assertEqual(self._resolve(login=found), found)
+
+    def _probe(self, stdout):
+        seen = {}
+
+        def fake_run(argv, **kw):
+            seen["argv"] = list(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+        with patch.object(triage.subprocess, "run", fake_run):
+            return triage.login_shell_claude(), seen.get("argv")
+
+    def test_the_login_shell_answer_survives_escape_codes(self):
+        """Measured: iTerm's shell integration prints escape codes, BEL-ended,
+        in front of `command -v claude`'s answer."""
+        exe = _fake_claude(Path(self.tmp.name) / "zsh-found" / "claude")
+        out = ("\x1b]1337;RemoteHost=me@mac\x07\x1b]1337;CurrentDir=/Users/me/p\x07"
+               "\x1b]1337;ShellIntegrationVersion=14;shell=zsh\x07" + exe + "\n")
+        self.assertEqual(self._probe(out)[0], exe)
+
+    def test_an_alias_or_a_missing_file_is_not_a_binary(self):
+        self.assertIsNone(self._probe("alias claude='npx claude'\n")[0])
+        self.assertIsNone(self._probe(str(Path(self.tmp.name) / "gone" / "claude") + "\n")[0])
+
+    def test_the_login_shell_is_interactive(self):
+        """zsh -lc does not read ~/.zshrc, where ~/.local/bin joins PATH."""
+        argv = self._probe("")[1]
+        self.assertIn("-ilc", argv)
+
+    def test_the_template_sets_path_with_local_bin_first(self):
+        _, d, _ = lane_plists()[0]
+        path = (d.get("EnvironmentVariables") or {}).get("PATH") or ""
+        dirs = path.split(":")
+        self.assertEqual(dirs[0], "__HOME__/.local/bin", path)
+        self.assertIn("/opt/homebrew/bin", dirs, "gh and python3 resolve from here")
+
+    def test_the_template_carries_the_login_identity(self):
+        """PR #628 R1: with PATH alone, claude is found and `claude -p` answers
+        "Not logged in", because the keychain lookup needs USER and LOGNAME."""
+        _, d, _ = lane_plists()[0]
+        env = d.get("EnvironmentVariables") or {}
+        self.assertEqual(env.get("HOME"), "__HOME__", env)
+        self.assertEqual(env.get("USER"), "__USER__", env)
+        self.assertEqual(env.get("LOGNAME"), "__USER__", env)
+
+
+# ---------------------------------------------------------------------------
+# ASK-3823: the no-model pre-pass. It closes an alert only on a fact read from
+# Linear or GitHub, never on a model's word. alert_triage_mutants.py reverts each
+# fix below and requires its class to go RED.
+# ---------------------------------------------------------------------------
+import json
+
+REPO = SCRIPTS.parent.parent.parent
+
+# THE DEDUP STATE IS A SCRATCH DIR FOR THE WHOLE MODULE. The pre-pass reads
+# alert-to-linear's fingerprint state, and the real one lives under ~/.cache.
+# A test that read it would pass or fail on whatever the fleet filed last night.
+SHIPPED_DEDUP_STATE_DIR = getattr(triage, "DEDUP_STATE_DIR", None)
+_DEDUP_TMP = tempfile.TemporaryDirectory(prefix="alert-triage-dedup-")
+triage.DEDUP_STATE_DIR = _DEDUP_TMP.name
+# The pre-pass cursor too: every apply pass writes it, and the real one sits in
+# ~/.config/kipi. The first run of this suite wrote it there, before this line.
+_CURSOR = Path(_DEDUP_TMP.name) / "cursor" / "prepass-cursor.json"
+triage.PREPASS_CURSOR_FILE = str(_CURSOR)
+
+
+def dedup_state(fp, **state):
+    """Write alert-to-linear's state file for one fingerprint, in the scratch dir."""
+    Path(_DEDUP_TMP.name, f"{fp}.json").write_text(json.dumps(state), encoding="utf-8")
+
+
+def clear_dedup_state():
+    for p in Path(_DEDUP_TMP.name).glob("*.json"):
+        p.unlink()
+    if _CURSOR.exists():
+        _CURSOR.unlink()
+
+
+def state_alert(ident, msg, created="2026-08-01T00:00:00Z", fp=None, count=1,
+                project="kipi-system", tag="kipi-system"):
+    """An alert the way alert-to-linear.py writes one: the message in a fence,
+    behind the filing checkout's tag. `count` is what the dedup state says this
+    ticket has counted; None writes no state file at all."""
+    fp = fp or f"fp-{ident}"
+    if count is not None:
+        dedup_state(fp, issue_id=f"uuid-{ident}", identifier=ident, count=count)
+    return alert(ident, created=created, project=project, desc=(
+        "Filed automatically by the fleet alert path.\n\n"
+        f"```\n[{tag}] {msg}\n```\n\n"
+        f"<!-- kipi-alert-fingerprint: {fp} -->"))
+
+
+def still_firing(count, msg, tag="kipi-system"):
+    """The repeat comment alert-to-linear.py posts (at most once per 12 hours)."""
+    return (f"Still firing. {count} occurrence(s) since this ticket opened.\n\n"
+            f"Most recent:\n```\n[{tag}] {msg}\n```")
+
+
+def work(ident, state_type, name=None):
+    """An ordinary, non-alert issue: the SUBJECT an alert can be about."""
+    return {"id": f"uuid-{ident}", "identifier": ident, "title": f"work {ident}",
+            "url": "", "createdAt": "2026-07-01T00:00:00Z", "description": "real work",
+            "state": {"name": name or state_type.title(), "type": state_type},
+            "project": {"name": "kipi-system"},
+            "labels": {"nodes": [{"id": "lid-owner:sana", "name": "owner:sana"}]}}
+
+
+def closes(board):
+    return [v["id"] for q, v in board.mutations()
+            if "issueUpdate" in q and v["input"].get("stateId") == "c"]
+
+
+def lane(board, apply=True, pr_state=None, prepass_only=False):
+    seen = []
+    out, err = io.StringIO(), io.StringIO()
+    kw = {"prepass_only": True} if prepass_only else {}
+    with patch.object(triage, "write_run_evidence", lambda line: None), \
+         redirect_stdout(out), redirect_stderr(err):
+        rc = triage.run_triage(board, limit=8, apply=apply,
+                               decider=lambda i: (seen.append(i["identifier"]), None)[1],
+                               pr_state=pr_state or (lambda repo, n: None), **kw)
+    return rc, seen, out.getvalue(), err.getvalue()
+
+
+STUCK = "kipi worker: ASK-50 is STUCK after 3 attempts and the loop has stopped picking it up."
+
+
+def stuck(ident):
+    return STUCK.replace("ASK-50", ident)
+
+
+class DedupScratch(unittest.TestCase):
+    """Empty dedup state before AND after: the D-tests file same-message alerts,
+    and a state file left behind would turn them into duplicates."""
+
+    def setUp(self):
+        clear_dedup_state()
+
+    def tearDown(self):
+        clear_dedup_state()
+
+
+class TestB2PrepassClosesOnlyEndedSubjects(DedupScratch):
+
+    def test_a_stuck_alert_whose_issue_is_done_is_closed_without_the_model(self):
+        b = Board([work("ASK-50", "completed", "Done"), state_alert("ASK-1", STUCK)])
+        rc, seen, out, err = lane(b)
+        self.assertEqual(closes(b), ["ASK-1"], out + err)
+        self.assertEqual(seen, [], "the model was asked about an alert the pre-pass owns")
+        note = b.comments["uuid-ASK-1"][0]
+        self.assertIn("ASK-50 is Done", note)
+        self.assertIn("no model", note)
+        self.assertIn("Nothing was deleted", note)
+        self.assertIn("pre-pass (no model): 1 closed", out)
+        self.assertEqual(rc, 0, err)
+
+    def test_negative_control_an_open_subject_goes_to_the_model(self):
+        b = Board([work("ASK-50", "backlog"), state_alert("ASK-1", STUCK)])
+        _, seen, _, _ = lane(b)
+        self.assertEqual(closes(b), [])
+        self.assertEqual(seen, ["ASK-1"])
+
+    def test_a_canceled_or_duplicate_subject_counts_as_ended(self):
+        for state_type in ("canceled", "duplicate"):
+            b = Board([work("ASK-50", state_type), state_alert("ASK-1", STUCK)])
+            lane(b)
+            self.assertEqual(closes(b), ["ASK-1"], state_type)
+
+    def test_spillover_is_never_closed_even_when_its_pr_merged(self):
+        """Merging is how a spillover finding comes to exist. The second message
+        quotes a converge page mid-text: only an ANCHORED pattern skips it."""
+        b = Board([work("ASK-50", "completed"),
+                   state_alert("ASK-1", "spillover sp-1a2b (major) from ASK-50: PR #7 "
+                               "review, nonblocking major: x https://github.com/o/r/pull/7"),
+                   state_alert("ASK-2", "spillover sp-3c4d (major) from ASK-50: PR #7 "
+                               "review, nonblocking major: converge ASK-50: hit 3-round cap")])
+        _, seen, _, _ = lane(b, pr_state=lambda repo, n: "MERGED")
+        self.assertEqual(closes(b), [])
+        self.assertEqual(sorted(seen), ["ASK-1", "ASK-2"])
+
+    def test_naming_a_closed_issue_is_not_being_about_it(self):
+        b = Board([work("ASK-50", "completed"),
+                   state_alert("ASK-1", "ASK-50 recurred on consulting PR #7: codex again"),
+                   state_alert("ASK-2", "Follow-up for consulting PR #7 (merged on APPROVE "
+                               "WITH NITS): ASK-50")])
+        _, seen, _, _ = lane(b, pr_state=lambda repo, n: "MERGED")
+        self.assertEqual(closes(b), [])
+        self.assertEqual(sorted(seen), ["ASK-1", "ASK-2"])
+
+    def test_a_pr_counts_only_through_an_explicit_url(self):
+        asked = []
+
+        def pr_state(repo, n):
+            asked.append((repo, n))
+            return "MERGED"
+        msg = "review-redrive: ASK-50 PR #10 still has kipi/reviewer-approved failing"
+        b = Board([work("ASK-50", "backlog"), state_alert("ASK-1", msg)])
+        lane(b, pr_state=pr_state)
+        self.assertEqual((closes(b), asked), ([], []),
+                         "a PR number with no repo was looked up somewhere")
+        b = Board([work("ASK-50", "backlog"), state_alert(
+            "ASK-1", msg + " https://github.com/o/other/pull/10")])
+        lane(b, pr_state=pr_state)
+        self.assertEqual(closes(b), ["ASK-1"])
+        self.assertEqual(asked, [("o/other", 10)])
+
+    def test_an_open_pr_or_an_unreadable_one_does_not_close(self):
+        msg = ("ci-redrive: ASK-50 PR #10 is still red on validate "
+               "https://github.com/o/r/pull/10")
+        for state in ("OPEN", "CLOSED", None):
+            b = Board([work("ASK-50", "backlog"), state_alert("ASK-1", msg)])
+            lane(b, pr_state=lambda repo, n, s=state: s)
+            self.assertEqual(closes(b), [], state)
+
+    def test_an_unreadable_subject_never_closes(self):
+        b = Board([state_alert("ASK-1", STUCK)])        # ASK-50 is not on the board
+        _, seen, _, _ = lane(b)
+        self.assertEqual(closes(b), [])
+        self.assertEqual(seen, ["ASK-1"])
+
+    def test_a_dry_run_writes_nothing_and_says_would_close(self):
+        b = Board([work("ASK-50", "completed"), state_alert("ASK-1", STUCK)])
+        rc, seen, out, _ = lane(b, apply=False)
+        self.assertEqual(b.mutations(), [])
+        self.assertEqual(seen, [], "a dry run must preview the pass the real one runs")
+        self.assertIn("WOULD CLOSE", out)
+        self.assertIn("pre-pass (no model): 1 would close", out)
+
+    def test_a_failed_close_is_counted_and_fails_the_pass(self):
+        b = Board([work("ASK-50", "completed"), state_alert("ASK-1", STUCK)],
+                  comment_ok=False)
+        rc, seen, out, err = lane(b)
+        self.assertEqual(closes(b), [], "closed with no recorded reason")
+        self.assertIn("1 failed", out.split("pre-pass")[1])
+        self.assertNotEqual(rc, 0, err)
+        self.assertEqual(seen, [])
+
+    def test_one_read_per_subject_for_a_cluster(self):
+        b = Board([work("ASK-50", "completed"),
+                   state_alert("ASK-1", STUCK, created="2026-08-01"),
+                   state_alert("ASK-2", "kipi dispatch: ASK-50 was launched but died "
+                               "immediately -- the loop is spending budget",
+                               created="2026-08-02")])
+        lane(b)
+        self.assertEqual(sorted(closes(b)), ["ASK-1", "ASK-2"])
+        reads = [v for q, v in b.calls if q == triage.ISSUE_Q and v == {"id": "ASK-50"}]
+        self.assertEqual(len(reads), 1)
+
+    def test_the_cap_bounds_the_closes(self):
+        issues = [work("ASK-50", "completed")] + [
+            state_alert(f"ASK-{n}", STUCK, created=f"2026-08-0{n}") for n in (1, 2, 3)]
+        b = Board(issues)
+        pool, _ = triage.lane_pool(b)
+        with redirect_stdout(io.StringIO()):
+            left, tally = triage.run_prepass(b, pool, True, lambda r, n: None, cap=2)
+        self.assertEqual(tally["closed"], 2)
+        self.assertEqual([i["identifier"] for i in left], ["ASK-3"])
+
+    def test_converge_pages_that_outlive_the_issue_are_not_closed(self):
+        """#606 review r1 major 1: a bare "converge ASK-N: " prefix closed a
+        machine-wide fault and unreviewed-code pages on "ASK-N is Done"."""
+        pages = [
+            "converge ASK-50: attempts ledger unwritable -- the retry cap is not "
+            "enforceable until it is fixed",
+            "converge ASK-50: refused: this run is under a test and /x/attempts.json "
+            "is the live ledger; set KIPI_STATE_DIR in the test -- the retry cap is "
+            "not enforceable until it is fixed",
+            "converge ASK-50: PR #7 is 'APPROVE' but only the degraded Opus fallback "
+            "reviewed it (codex was down) - held, armed. Needs a real review",
+            "converge ASK-50: PR #7 is 'APPROVE' at abc but its head def was never "
+            "reviewed, and round 2 changed nothing",
+            "worker: ASK-50 PR #7 is approved at abc but its head def is still "
+            "unreviewed after 2 re-review rounds",
+        ]
+        b = Board([work("ASK-50", "completed", "Done")]
+                  + [state_alert(f"ASK-{n}", m) for n, m in enumerate(pages, 1)])
+        _, seen, _, _ = lane(b)
+        self.assertEqual(closes(b), [])
+        self.assertEqual(sorted(seen), ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5"])
+
+    def test_converge_pages_about_the_run_still_close(self):
+        """Negative control for the narrowing."""
+        pages = ["converge ASK-50: stopped, no PR after round 1",
+                 "converge ASK-50: APPROVE WITH NITS after 1 round(s), PR #7 approved",
+                 "converge ASK-50: review produced no verdict on round 2",
+                 "converge ASK-50: stalled at 'REQUEST CHANGES', no code change in round 2",
+                 "converge ASK-50: hit 3-round cap, still REQUEST CHANGES. Parked"]
+        b = Board([work("ASK-50", "completed", "Done")]
+                  + [state_alert(f"ASK-{n}", m) for n, m in enumerate(pages, 1)])
+        lane(b)
+        self.assertEqual(sorted(closes(b)), ["ASK-1", "ASK-2", "ASK-3", "ASK-4", "ASK-5"])
+
+    def test_every_converge_page_is_classified(self):
+        src = (REPO / "q-system/.q-system/scripts/converge.sh").read_text(encoding="utf-8")
+        pages = [l for l in src.splitlines()
+                 if '"converge $ISSUE: ' in l and not l.lstrip().startswith("#")]
+        listed = [text for _, producer, text, _ in triage.SUBJECT_SHAPES
+                  if producer.endswith("converge.sh")]
+        listed += [text for text, _ in triage.CONVERGE_NOT_SUBJECT]
+        self.assertGreaterEqual(len(pages), 8, "converge.sh pages were not found")
+        for line in pages:
+            hits = [text for text in listed if text in line]
+            self.assertEqual(len(hits), 1, f"unclassified or doubly classified: {line.strip()}")
+
+    def test_reads_are_bounded_even_when_nothing_closes(self):
+        """#606 review r1 major 3: open subjects cost a read each and never hit
+        the close cap."""
+        b = Board([work(f"ASK-{50 + n}", "backlog") for n in range(5)]
+                  + [state_alert(f"ASK-{n + 1}", stuck(f"ASK-{50 + n}"),
+                                 created=f"2026-08-0{n + 1}") for n in range(5)])
+        pool, _ = triage.lane_pool(b)
+        with redirect_stdout(io.StringIO()):
+            left, tally = triage.run_prepass(b, pool, True, lambda r, n: None, max_lookups=2)
+        subject_reads = [v for q, v in b.calls if q == triage.ISSUE_Q
+                         and v["id"] in {f"ASK-{50 + n}" for n in range(5)}]
+        self.assertEqual(len(subject_reads), 2)
+        self.assertEqual(tally["unchecked"], 3)
+        self.assertEqual(len(left), 5, "an unchecked alert must still reach the model")
+
+    def test_the_deadline_hands_the_rest_to_the_model(self):
+        b = Board([work("ASK-50", "completed"), state_alert("ASK-1", STUCK)])
+        pool, _ = triage.lane_pool(b)
+        with redirect_stdout(io.StringIO()):
+            left, tally = triage.run_prepass(b, pool, True, lambda r, n: None, deadline_s=0)
+        self.assertEqual(([i["identifier"] for i in left], tally["unchecked"]), (["ASK-1"], 1))
+        self.assertEqual(closes(b), [])
+
+    def test_every_shape_still_matches_what_its_producer_writes(self):
+        """A filer reworded is a shape that silently stops matching."""
+        for shape, producer, text, _ in triage.SUBJECT_SHAPES:
+            src = (REPO / producer).read_text(encoding="utf-8")
+            self.assertIn(text, src, f"{shape}: {producer} no longer writes {text!r}")
+
+
+class TestB3AStandingTicketClosesOnlyWhenEverySubjectEnded(DedupScratch):
+    """#606 review r3 (2026-11-06 12:22), the blocker. alert-to-linear.py strips
+    every digit before it fingerprints, so "ASK-50 is STUCK" and "ASK-60 is
+    STUCK" are ONE fingerprint and count on ONE ticket. Measured on the live
+    queue 2026-11-07: of the 10 alerts the first pre-pass would have closed, 5
+    carried repeats naming other subjects (ASK-1511 named 6, among them ASK-3064,
+    whose PR #560 is still open), and 7 had no dedup state to count against."""
+
+    LIVE = stuck("ASK-60")
+
+    def board(self, *extra):
+        return Board([work("ASK-50", "completed", "Done"), work("ASK-60", "backlog"),
+                      work("ASK-70", "completed", "Done"), *extra])
+
+    def test_a_repeat_naming_a_live_issue_keeps_the_standing_ticket_open(self):
+        b = self.board(state_alert("ASK-1", STUCK, count=2))
+        b.comments["uuid-ASK-1"] = [still_firing(2, self.LIVE)]
+        _, seen, out, err = lane(b)
+        self.assertEqual(closes(b), [], "closed the only ticket counting ASK-60, still stuck")
+        self.assertEqual(seen, ["ASK-1"], out + err)
+
+    def test_a_counted_repeat_with_no_comment_keeps_it_open(self):
+        """A repeat inside 12 hours of the last comment is counted, not written:
+        its subject is unknown, so it cannot be proven ended."""
+        b = self.board(state_alert("ASK-1", STUCK, count=2))
+        _, seen, _, _ = lane(b)
+        self.assertEqual(closes(b), [])
+        self.assertEqual(seen, ["ASK-1"])
+
+    def test_with_no_dedup_state_every_written_repeat_is_still_read(self):
+        """7 of the 10 measured tickets predate the 2026-10-27 dedup cache. With
+        no counter, the written record is what the ticket stands for, so a live
+        subject in it keeps the ticket open (ASK-1511 named ASK-3064)."""
+        b = self.board(state_alert("ASK-1", STUCK, count=None))
+        b.comments["uuid-ASK-1"] = [still_firing(2, self.LIVE)]
+        _, seen, _, _ = lane(b)
+        self.assertEqual(closes(b), [])
+        self.assertEqual(seen, ["ASK-1"])
+
+    def test_a_newer_ticket_holding_the_fingerprint_does_not_free_a_live_repeat(self):
+        b = self.board(state_alert("ASK-1", STUCK, count=None))
+        dedup_state("fp-ASK-1", issue_id="uuid-ASK-9", identifier="ASK-9", count=1)
+        b.comments["uuid-ASK-1"] = [still_firing(2, self.LIVE)]
+        lane(b)
+        self.assertEqual(closes(b), [])
+
+    def test_negative_control_a_ticket_no_longer_counted_on_closes_on_its_record(self):
+        """The alert path never counts on it again, so nothing unseen can arrive."""
+        for state in (None, {"issue_id": "uuid-ASK-9", "identifier": "ASK-9", "count": 3}):
+            clear_dedup_state()
+            b = self.board(state_alert("ASK-1", STUCK, count=None))
+            if state:
+                dedup_state("fp-ASK-1", **state)
+            _, _, out, err = lane(b)
+            self.assertEqual(closes(b), ["ASK-1"], (state, out + err))
+            self.assertIn("no longer counts on this ticket", b.comments["uuid-ASK-1"][-1])
+
+    def test_a_full_comment_page_may_hide_a_repeat(self):
+        b = self.board(state_alert("ASK-1", STUCK, count=101))
+        b.comments["uuid-ASK-1"] = [still_firing(n + 2, stuck("ASK-70")) for n in range(100)]
+        lane(b)
+        self.assertEqual(closes(b), [])
+
+    def test_negative_control_every_counted_subject_ended_so_it_closes(self):
+        b = self.board(state_alert("ASK-1", STUCK, count=2))
+        b.comments["uuid-ASK-1"] = [still_firing(2, stuck("ASK-70"))]
+        _, seen, out, err = lane(b)
+        self.assertEqual(closes(b), ["ASK-1"], out + err)
+        self.assertEqual(seen, [])
+        note = b.comments["uuid-ASK-1"][-1]
+        self.assertIn("ASK-50 is Done", note)
+        self.assertIn("ASK-70 is Done", note)
+
+    def test_a_repeat_of_another_shape_is_not_judged(self):
+        b = self.board(state_alert("ASK-1", STUCK, count=2))
+        b.comments["uuid-ASK-1"] = [still_firing(2, "something else entirely")]
+        lane(b)
+        self.assertEqual(closes(b), [])
+
+    def test_the_state_dir_is_the_one_alert_to_linear_writes(self):
+        """Two readers of one file layout: pin the path, so a move cannot leave
+        the pre-pass reading an empty directory and refusing everything forever."""
+        atl = _load("atl_for_dedup_dir", "alert-to-linear.py")
+        with tempfile.TemporaryDirectory() as home, \
+                patch.dict(os.environ, {"HOME": home}):
+            self.assertEqual(os.path.expanduser(SHIPPED_DEDUP_STATE_DIR),
+                             atl._default_state_dir())
+
+
+DUP = "critic engine does not accept `capture` (likely reverted by a fleet sync)"
+
+
+class TestB4ExactDuplicatesCloseIntoTheNewest(DedupScratch):
+    """Measured 2026-11-07 on the 1288 queued alerts: 75 older tickets repeat the
+    message of a newer open ticket in the same project, 47 of them the critic
+    alert filed from 48 differently named worktrees. The fingerprint keys on the
+    checkout tag, so each worktree opened its own ticket."""
+
+    def test_the_older_duplicates_close_and_the_newest_stays(self):
+        b = Board([state_alert("ASK-1", DUP, created="2026-09-01", tag="wt"),
+                   state_alert("ASK-2", DUP, created="2026-09-02", tag="land-wt-1"),
+                   state_alert("ASK-3", DUP, created="2026-09-03", tag="consulting")])
+        _, seen, out, err = lane(b)
+        self.assertEqual(sorted(closes(b)), ["ASK-1", "ASK-2"], out + err)
+        self.assertEqual(seen, ["ASK-3"], "the kept ticket must still reach the model")
+        note = b.comments["uuid-ASK-1"][0]
+        self.assertIn("Duplicate of ASK-3", note)
+        self.assertIn("Nothing was deleted", note)
+
+    def test_the_same_message_in_another_project_is_not_a_duplicate(self):
+        b = Board([state_alert("ASK-1", DUP, created="2026-09-01", project="Chief"),
+                   state_alert("ASK-2", DUP, created="2026-09-02")])
+        lane(b)
+        self.assertEqual(closes(b), [])
+
+    def test_a_different_message_is_not_a_duplicate(self):
+        b = Board([state_alert("ASK-1", DUP + " again", created="2026-09-01"),
+                   state_alert("ASK-2", DUP, created="2026-09-02")])
+        lane(b)
+        self.assertEqual(closes(b), [])
+
+    def test_ids_are_part_of_the_message(self):
+        """The fingerprint erases ASK-50 vs ASK-60. This key must not."""
+        b = Board([work("ASK-50", "backlog"), work("ASK-60", "backlog"),
+                   state_alert("ASK-1", stuck("ASK-50"), created="2026-09-01"),
+                   state_alert("ASK-2", stuck("ASK-60"), created="2026-09-02")])
+        lane(b)
+        self.assertEqual(closes(b), [])
+
+    def test_an_older_ticket_carrying_another_subject_stays_open(self):
+        """Round-3 blocker, duplicate side: a repeat on the older ticket that the
+        kept one does not carry would be lost with it."""
+        b = Board([work("ASK-50", "backlog"), work("ASK-60", "backlog"),
+                   state_alert("ASK-1", stuck("ASK-50"), created="2026-09-01",
+                               fp="fp-shared", count=None),
+                   state_alert("ASK-2", stuck("ASK-50"), created="2026-09-02",
+                               fp="fp-shared", count=1)])
+        b.comments["uuid-ASK-1"] = [still_firing(2, stuck("ASK-60"))]
+        lane(b)
+        self.assertEqual(closes(b), [])
+
+    def test_an_older_ticket_the_state_no_longer_names_closes_on_its_record(self):
+        """The newer ticket took the fingerprint over, so the older one is
+        counted on no more and stands for what is written on it."""
+        b = Board([state_alert("ASK-1", DUP, created="2026-09-01", fp="fp-shared",
+                               count=None),
+                   state_alert("ASK-2", DUP, created="2026-09-02", fp="fp-shared",
+                               count=4)])
+        lane(b)
+        self.assertEqual(closes(b), ["ASK-1"])
+
+    def test_a_standing_older_ticket_with_unseen_repeats_stays_open(self):
+        """It still holds its own fingerprint and has counted 3 with 2 written:
+        the third is unknown, so it cannot be shown to be the kept message."""
+        b = Board([state_alert("ASK-1", DUP, created="2026-09-01", tag="wt", count=3),
+                   state_alert("ASK-2", DUP, created="2026-09-02", tag="consulting")])
+        b.comments["uuid-ASK-1"] = [still_firing(2, DUP, tag="wt")]
+        lane(b)
+        self.assertEqual(closes(b), [])
+
+    def test_negative_control_a_pre_cache_ticket_closes_on_its_record(self):
+        """The 47 critic tickets predate the dedup cache: no counter names them."""
+        b = Board([state_alert("ASK-1", DUP, created="2026-09-01", tag="wt", count=None),
+                   state_alert("ASK-2", DUP, created="2026-09-02", tag="consulting")])
+        lane(b)
+        self.assertEqual(closes(b), ["ASK-1"])
+
+    def test_a_kept_ticket_closed_meanwhile_closes_nothing(self):
+        b = Board([state_alert("ASK-1", DUP, created="2026-09-01"),
+                   state_alert("ASK-2", DUP, created="2026-09-02")])
+        pool, _ = triage.lane_pool(b)
+        b.issues["ASK-2"]["state"] = {"name": "Canceled", "type": "canceled"}
+        with redirect_stdout(io.StringIO()):
+            triage.run_prepass(b, pool, True, lambda r, n: None)
+        self.assertEqual(closes(b), [])
+
+    def test_a_dry_run_names_the_duplicates_and_writes_nothing(self):
+        b = Board([state_alert("ASK-1", DUP, created="2026-09-01"),
+                   state_alert("ASK-2", DUP, created="2026-09-02")])
+        _, _, out, _ = lane(b, apply=False)
+        self.assertEqual(b.mutations(), [])
+        self.assertIn("WOULD CLOSE", out)
+        self.assertIn("duplicate 1", out)
+
+
+class TestB6APrShapeEndsWithItsPr(DedupScratch):
+    """#630 review r1, major 1. Four shapes page about a PR, and "ASK-50 is Done"
+    does not end "PR #10 is still red". The first cut closed them anyway."""
+
+    CI = ("ci-redrive: ASK-50 PR #10 is still red on validate after the machine "
+          "tier. https://github.com/o/r/pull/10")
+    ARMED = "worker: ASK-50 PR #10 is NOT armed for auto-merge https://github.com/o/r/pull/10"
+
+    def test_an_open_pr_keeps_its_page_open_after_the_issue_is_done(self):
+        for msg in (self.CI, self.ARMED):
+            b = Board([work("ASK-50", "completed", "Done"), state_alert("ASK-1", msg)])
+            _, seen, _, _ = lane(b, pr_state=lambda r, n: "OPEN")
+            self.assertEqual((closes(b), seen), ([], ["ASK-1"]), msg)
+
+    def test_a_pr_shape_with_no_url_never_closes_on_its_issue(self):
+        b = Board([work("ASK-50", "completed", "Done"),
+                   state_alert("ASK-1", "ci-redrive: ASK-50 PR #10 is still red on validate")])
+        lane(b, pr_state=lambda r, n: "MERGED")
+        self.assertEqual(closes(b), [])
+
+    def test_negative_control_a_closed_pr_and_an_ended_issue_close(self):
+        b = Board([work("ASK-50", "completed", "Done"), state_alert("ASK-1", self.CI)])
+        lane(b, pr_state=lambda r, n: "CLOSED")
+        self.assertEqual(closes(b), ["ASK-1"])
+        self.assertIn("o/r#10 is closed unmerged and ASK-50 is Done",
+                      b.comments["uuid-ASK-1"][-1])
+
+
+class TestB7TheReadBoundResumesWhereItStopped(DedupScratch):
+    """#630 review r1, major 2. Alerts about open subjects at the front of the
+    oldest-first pool spent the whole read bound on every pass, so the closable
+    ones behind them were never examined."""
+
+    def passes(self, b, n, apply=True, max_lookups=5):
+        closed = []
+        for _ in range(n):
+            pool, _ = triage.lane_pool(b)
+            with redirect_stdout(io.StringIO()):
+                _, tally = triage.run_prepass(b, pool, apply, lambda r, n: None,
+                                              max_lookups=max_lookups)
+            closed.append(tally["closed"])
+        return closed
+
+    def board(self):
+        return Board([work(f"ASK-{60 + n}", "backlog") for n in range(5)]
+                     + [work("ASK-50", "completed", "Done")]
+                     + [state_alert(f"ASK-{n + 1}", stuck(f"ASK-{60 + n}"),
+                                    created=f"2026-08-0{n + 1}") for n in range(5)]
+                     + [state_alert("ASK-8", STUCK, created="2026-08-08"),
+                        state_alert("ASK-9", "kipi dispatch: ASK-50 was launched but "
+                                    "died immediately", created="2026-08-09")])
+
+    def test_closable_alerts_behind_live_ones_are_reached(self):
+        b = self.board()
+        self.assertEqual(self.passes(b, 1), [0], "5 open subjects spend the bound of 5")
+        self.assertEqual(self.passes(b, 1), [2])
+        self.assertEqual(sorted(closes(b)), ["ASK-8", "ASK-9"])
+
+    def test_a_dry_run_does_not_move_the_cursor(self):
+        b = self.board()
+        self.passes(b, 1, apply=False)
+        self.assertFalse(_CURSOR.exists())
+        self.assertEqual(self.passes(b, 1), [0], "the apply pass still starts at the oldest")
+
+    def test_a_pass_that_saw_everything_starts_from_the_oldest_next(self):
+        b = self.board()
+        self.passes(b, 1)
+        self.assertIsNotNone(triage.read_cursor())
+        self.passes(b, 1, max_lookups=100)
+        self.assertIsNone(triage.read_cursor())
+
+    def test_a_cached_read_does_not_carry_the_cursor_past_a_skipped_alert(self):
+        """C rides on A's cached read after B ran out of reads. The cursor must
+        stop at A, or B is skipped again next pass."""
+        b = Board([work("ASK-60", "backlog"), work("ASK-61", "completed", "Done"),
+                   state_alert("ASK-1", stuck("ASK-60"), created="2026-08-01"),
+                   state_alert("ASK-2", stuck("ASK-61"), created="2026-08-02"),
+                   state_alert("ASK-3", "kipi dispatch: ASK-60 was launched but died "
+                               "immediately", created="2026-08-03")])
+        self.assertEqual(self.passes(b, 2, max_lookups=2), [0, 1])
+        self.assertEqual(closes(b), ["ASK-2"])
+
+
+class TestB5PrepassOnlyCallsNoModel(DedupScratch):
+    """The founder's drain runs the pre-pass alone, so it spends no quota."""
+
+    def test_prepass_only_closes_and_asks_no_model(self):
+        b = Board([work("ASK-50", "completed"), state_alert("ASK-1", STUCK),
+                   alert("ASK-2")])
+        rc, seen, out, err = lane(b, prepass_only=True)
+        self.assertEqual(closes(b), ["ASK-1"], out + err)
+        self.assertEqual(seen, [])
+        self.assertIn("1 still queued", out)
+        self.assertEqual(rc, 0, err)
+
+    def test_the_cli_has_the_flag(self):
+        a = triage.build_parser().parse_args(["run", "--prepass-only"])
+        self.assertTrue(a.prepass_only)
+
+
+# ---------------------------------------------------------------------------
+# ASK-4014: the hold's exit. A held alert re-enters on an EVENT since its hold,
+# never on age; one whose subject ended is closed by the pre-pass. Measured
+# 2026-11-08: 59 held alerts, none ever re-tested, because lane_pool skipped
+# every held alert and the rationale asked for a hand edit nothing made.
+# ---------------------------------------------------------------------------
+HOLD_AT = "2026-10-01T00:00:00Z"
+AFTER = "2026-10-05T00:00:00Z"
+BEFORE = "2026-09-20T00:00:00Z"
+
+
+def hold_note(desc="", model=None, basis=True):
+    """The rationale do_hold posts, with or without the basis marker (a hold from
+    before ASK-4014 has none)."""
+    body = f"{triage.HOLD_MARKER}\nTriage decision: not executable.\n\nwhy"
+    # getattr, so this fixture also builds against a script without the exit
+    # (the red run on main), and the cases fail on behaviour, not on a name.
+    if basis and hasattr(triage, "hold_basis"):
+        body += "\n" + triage.hold_basis(desc, model)
+    return body
+
+
+def held(ident, msg=None, comments=(), basis=True, model=None, **kw):
+    """A held alert, with the hold note dated HOLD_AT plus (time, body) comments."""
+    a = state_alert(ident, msg or f"lane-h-digest: something odd ({ident})", **kw)
+    a["labels"]["nodes"].append({"id": "lid-triage:held", "name": "triage:held"})
+    notes = [(HOLD_AT, hold_note(a["description"], model, basis))] + list(comments)
+    notes.sort(key=lambda c: c[0])
+    return a, notes
+
+
+def board_with(*helds, extra=()):
+    issues = [a for a, _ in helds] + list(extra)
+    b = Board(issues, team_labels=("owner:sana", "needs-triage", "triage:held"))
+    for a, notes in helds:
+        b.comments[a["id"]] = [body for _, body in notes]
+        b.comment_at[a["id"]] = [at for at, _ in notes]
+    return b
+
+
+def label_removals(board):
+    return [v["id"] for q, v in board.mutations()
+            if "issueUpdate" in q and "lid-triage:held" in (v["input"].get("removedLabelIds") or [])]
+
+
+class TestH1AHeldAlertReentersOnlyOnAnEvent(DedupScratch):
+
+    def test_an_unchanged_hold_stays_held_however_old(self):
+        """The mutant: re-entering by age. Held 13 months ago, nothing since."""
+        a, notes = held("ASK-1")
+        notes[0] = ("2025-10-01T00:00:00Z", notes[0][1])
+        b = board_with((a, notes))
+        b.comment_at[a["id"]] = ["2025-10-01T00:00:00Z"]
+        rc, seen, out, err = lane(b)
+        self.assertEqual(seen, [], "an unchanged hold went to the model")
+        self.assertEqual(label_removals(b), [])
+        self.assertIn("held: 1 after the pre-pass, 0 re-entered, 1 unchanged", out)
+        self.assertEqual(rc, 0, err)
+
+    def test_a_repeat_after_the_hold_reenters_it_with_the_evidence(self):
+        msg = "lane-h-digest: something odd (ASK-1)"
+        a, notes = held("ASK-1", msg, comments=[(AFTER, still_firing(2, msg))])
+        b = board_with((a, notes))
+        seen = []
+        out, err = io.StringIO(), io.StringIO()
+
+        def decider(issue):
+            seen.append(issue)
+            return None
+        with patch.object(triage, "write_run_evidence", lambda line: None), \
+             redirect_stdout(out), redirect_stderr(err):
+            triage.run_triage(b, limit=8, apply=True, decider=decider,
+                              pr_state=lambda r, n: None)
+        self.assertEqual([i["identifier"] for i in seen], ["ASK-1"], out.getvalue())
+        self.assertNotIn("triage:held", b.labels_of("ASK-1"))
+        self.assertIn("it recurred since the hold", triage.prompt_description(seen[0]))
+        note = b.comments["uuid-ASK-1"][-1]
+        self.assertIn(triage.REENTRY_MARKER, note)
+        self.assertIn("1 repeat comment(s)", note)
+
+    def test_a_repeat_from_before_the_hold_is_not_an_event(self):
+        msg = "lane-h-digest: something odd (ASK-1)"
+        a, notes = held("ASK-1", msg, comments=[(BEFORE, still_firing(2, msg))])
+        _, seen, _, _ = lane(board_with((a, notes)))
+        self.assertEqual(seen, [])
+
+    def test_alert_to_linear_counting_it_after_the_hold_reenters_it(self):
+        a, notes = held("ASK-1")
+        triage_dedup = {"issue_id": "uuid-ASK-1", "identifier": "ASK-1", "count": 3,
+                        "last_at": triage._epoch(AFTER)}
+        dedup_state("fp-ASK-1", **triage_dedup)
+        b = board_with((a, notes))
+        # Counted an hour ago: still firing. A count older than QUIET_HOURS on a
+        # held alert closes it instead (ASK-7845, TestQ1).
+        with patch.object(triage, "_wall_now", lambda: triage._epoch(AFTER) + 3600,
+                          create=True):
+            _, seen, _, _ = lane(b)
+        self.assertEqual(seen, ["ASK-1"])
+        self.assertIn("alert-to-linear counted it again", b.comments["uuid-ASK-1"][-1])
+
+    def test_a_changed_description_reenters_it(self):
+        a, notes = held("ASK-1")
+        a["description"] += "\nedited after the hold"
+        _, seen, _, _ = lane(board_with((a, notes)))
+        self.assertEqual(seen, ["ASK-1"])
+
+    def test_a_new_triage_model_reenters_it(self):
+        a, notes = held("ASK-1", model="claude-old-model")
+        b = board_with((a, notes))
+        _, seen, _, _ = lane(b)
+        self.assertEqual(seen, ["ASK-1"])
+        self.assertIn("claude-old-model to", b.comments["uuid-ASK-1"][-1])
+
+    def test_a_hold_with_no_basis_re_enters_only_on_recurrence(self):
+        """A hold from before ASK-4014: no digest, no model, so only (a) applies."""
+        a, notes = held("ASK-1", basis=False)
+        a["description"] += "\nedited"
+        _, seen, _, _ = lane(board_with((a, notes)))
+        self.assertEqual(seen, [])
+
+    def test_an_unreadable_comment_list_keeps_the_hold(self):
+        a, notes = held("ASK-1")
+        b = board_with((a, notes))
+        b.comments[a["id"]] += ["x"] * triage.COMMENTS_PAGE
+        _, seen, out, _ = lane(b)
+        self.assertEqual(seen, [])
+        self.assertIn("1 unreadable", out)
+
+    def test_a_dry_run_writes_nothing(self):
+        msg = "lane-h-digest: something odd (ASK-1)"
+        a, notes = held("ASK-1", msg, comments=[(AFTER, still_firing(2, msg))])
+        b = board_with((a, notes))
+        _, _, out, _ = lane(b, apply=False)
+        self.assertEqual(b.mutations(), [])
+        self.assertIn("WOULD RE-ENTER", out)
+
+
+class TestH2AReheldAlertDoesNotLoop(DedupScratch):
+    """The baseline is the LATEST hold or re-entry note. Keyed on the first hold,
+    an alert the model holds again re-enters every night on the same old repeat."""
+
+    def test_rehold_then_next_pass_stays_held(self):
+        msg = "lane-h-digest: something odd (ASK-1)"
+        a, notes = held("ASK-1", msg, comments=[(AFTER, still_firing(2, msg))])
+        b = board_with((a, notes))
+        b.now = "2026-11-08T03:00:00Z"
+        lane_holds = lambda i: ("HOLD", "still not executable")  # noqa: E731
+        with patch.object(triage, "write_run_evidence", lambda line: None), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            triage.run_triage(b, limit=8, apply=True, decider=lane_holds,
+                              pr_state=lambda r, n: None)
+        self.assertIn("triage:held", b.labels_of("ASK-1"), "the model's re-hold did not land")
+        # The re-hold posted its own reason and basis after the re-entry note.
+        self.assertIn(triage.HOLD_MARKER, b.comments["uuid-ASK-1"][-1])
+        self.assertIn("still not executable", b.comments["uuid-ASK-1"][-1])
+        b.now = "2026-11-09T03:00:00Z"
+        _, seen, _, _ = lane(b)
+        self.assertEqual(seen, [], "the same old repeat re-entered it a second night")
+
+    def test_a_retried_hold_posts_its_rationale_once(self):
+        """R7 still holds: the latest note is this hold's, so nothing is re-posted."""
+        a = alert("ASK-1")
+        b = Board([a], team_labels=("owner:sana", "needs-triage", "triage:held"))
+        triage._post_hold_rationale(b, a["id"], "ASK-1", "why", a["description"])
+        triage._post_hold_rationale(b, a["id"], "ASK-1", "why", a["description"])
+        self.assertEqual(len(b.comments[a["id"]]), 1)
+
+
+class TestH3AHeldAlertWhoseSubjectEndedIsClosed(DedupScratch):
+
+    def test_the_pre_pass_closes_a_held_stuck_alert_whose_issue_is_done(self):
+        a, notes = held("ASK-1", STUCK)
+        b = board_with((a, notes), extra=[work("ASK-50", "completed", "Done")])
+        rc, seen, out, err = lane(b)
+        self.assertEqual(closes(b), ["ASK-1"], out + err)
+        self.assertEqual(seen, [])
+        self.assertIn("ASK-50 is Done", b.comments["uuid-ASK-1"][-1])
+        self.assertEqual(rc, 0, err)
+
+    def test_a_held_stuck_alert_whose_issue_is_open_stays_held(self):
+        a, notes = held("ASK-1", STUCK)
+        b = board_with((a, notes), extra=[work("ASK-50", "backlog")])
+        _, seen, _, _ = lane(b)
+        self.assertEqual(closes(b), [])
+        self.assertEqual(seen, [])
+
+
+class TestH4AReentryNeverRemovesTheLabelWithoutItsNote(DedupScratch):
+
+    def test_a_failed_note_keeps_the_hold_and_fails_the_pass(self):
+        msg = "lane-h-digest: something odd (ASK-1)"
+        a, notes = held("ASK-1", msg, comments=[(AFTER, still_firing(2, msg))])
+        b = board_with((a, notes))
+        b.comment_ok = False
+        rc, seen, _, err = lane(b)
+        self.assertEqual(label_removals(b), [])
+        self.assertIn("triage:held", b.labels_of("ASK-1"))
+        self.assertEqual(seen, [])
+        self.assertEqual(rc, 1, err)
+        self.assertIn("re-entry(ies) failed", err)
+
+
+class TestH5TheHoldNoteNamesItsConsumer(unittest.TestCase):
+
+    def test_the_hold_note_asks_for_no_hand_edit(self):
+        a = alert("ASK-1")
+        b = Board([a], team_labels=("owner:sana", "needs-triage", "triage:held"))
+        triage._post_hold_rationale(b, a["id"], "ASK-1", "why", a["description"])
+        note = b.comments[a["id"]][0]
+        self.assertNotIn("Remove the", note)
+        self.assertIn("re-tests this hold every pass", note)
+        self.assertTrue(triage.HOLD_BASIS_RE.search(note), note)
+
+
+# ---------------------------------------------------------------------------
+# ASK-7845: a held alert that stopped firing closes. Measured 2026-12-21 on the
+# live board: 82 held, 4 of them carry a subject shape the pre-pass knows, and a
+# hold left only on recurrence, so 0 closed a night for 4 nights while held grew
+# 37 to 66. 40 of the 82 had not been counted by alert-to-linear for 24h or more.
+# Founder 2026-12-21: an alert that clears on its own is not a ticket.
+# ---------------------------------------------------------------------------
+NOW = 1_794_106_800.0          # 2026-11-08T03:00:00Z, the Board's own clock
+
+
+def quiet_lane(board, apply=True):
+    with patch.object(triage, "_wall_now", lambda: NOW):
+        return lane(board, apply=apply)
+
+
+class TestQ1AHeldAlertThatStoppedFiringCloses(DedupScratch):
+
+    def held_seen(self, ident, hours_ago, **kw):
+        a, notes = held(ident, **kw)
+        if hours_ago is not None:
+            dedup_state(f"fp-{ident}", issue_id=f"uuid-{ident}", identifier=ident,
+                        count=1, last_at=NOW - hours_ago * 3600)
+        return a, notes
+
+    def test_held_and_quiet_for_a_day_closes_with_its_reason(self):
+        b = board_with(self.held_seen("ASK-1", 30))
+        rc, seen, out, err = quiet_lane(b)
+        self.assertEqual(closes(b), ["ASK-1"], out + err)
+        self.assertEqual(seen, [], "a quiet alert went to the model")
+        note = b.comments["uuid-ASK-1"][-1]
+        self.assertIn("30h ago", note)
+        self.assertIn("files a new ticket", note)
+        self.assertIn("(quiet 1)", out)
+        self.assertEqual(rc, 0, err)
+
+    def test_held_and_seen_recently_stays_open(self):
+        b = board_with(self.held_seen("ASK-1", 2))
+        _, _, out, err = quiet_lane(b)
+        self.assertEqual(closes(b), [], out + err)
+
+    def test_an_unheld_quiet_alert_is_left_to_the_model(self):
+        a = state_alert("ASK-1", "lane-h-digest: something odd (ASK-1)")
+        dedup_state("fp-ASK-1", issue_id="uuid-ASK-1", identifier="ASK-1", count=1,
+                    last_at=NOW - 72 * 3600)
+        b = Board([a])
+        _, seen, out, err = quiet_lane(b)
+        self.assertEqual(closes(b), [], out + err)
+        self.assertEqual(seen, ["ASK-1"])
+
+    def test_no_last_seen_time_never_closes(self):
+        b = board_with(self.held_seen("ASK-1", None))
+        _, _, out, err = quiet_lane(b)
+        self.assertEqual(closes(b), [], out + err)
+
+    def test_a_state_naming_another_ticket_never_closes(self):
+        a, notes = held("ASK-1")
+        dedup_state("fp-ASK-1", issue_id="uuid-ASK-9", identifier="ASK-9", count=1,
+                    last_at=NOW - 72 * 3600)
+        b = board_with((a, notes))
+        _, _, out, err = quiet_lane(b)
+        self.assertEqual(closes(b), [], out + err)
+
+    def test_a_dry_run_previews_and_writes_nothing(self):
+        b = board_with(self.held_seen("ASK-1", 30))
+        _, _, out, _ = quiet_lane(b, apply=False)
+        self.assertEqual(b.mutations(), [])
+        self.assertIn("1 would close (quiet 1)", out)
+
+
+class TestQ2DuplicateStateIsNotOpen(unittest.TestCase):
+
+    def test_fetch_open_leaves_out_the_duplicate_state_type(self):
+        """67 a night were refused for state type 'duplicate': closed tickets read
+        as open, and counted as open by every reader of fetch_open."""
+        seen = {}
+
+        class Capture:
+            def graphql(self, q, v):
+                seen.update(v)
+                return {"issues": {"pageInfo": {"hasNextPage": False}, "nodes": []}}
+        triage.fetch_open(Capture(), None)
+        self.assertIn("duplicate", seen["f"]["state"]["type"]["nin"])
+
+
+class TestHeldAlertsAreLeftOut(unittest.TestCase):
+    """`linear-alert-triage.py count`: held alerts leave the per-project count
+    (ASK-7845). count_open is pure, fed hand-built issues."""
+
+    ALERT = "Filed automatically.\n\n<!-- kipi-alert-fingerprint: fp1 -->"
+
+    @staticmethod
+    def issue(project, desc="work", labels=()):
+        return {"description": desc, "project": {"name": project},
+                "labels": {"nodes": [{"name": n} for n in labels]}}
+
+    def test_held_alert_is_counted_apart(self):
+        i, A = self.issue, self.ALERT
+        per, held = triage.count_open([
+            i("kipi-system"), i("kipi-system", A),          # work, open unheld alert
+            i("kipi-system", A, ("triage:held",)),            # held: left out
+            i("chief", A, ("triage:held",)), i(None)])
+        self.assertEqual(per["kipi-system"], 2)
+        self.assertNotIn("chief", per)
+        self.assertEqual(per["(no project)"], 1)
+        self.assertEqual(held, 2)
+        self.assertIn("left out: 2 held alert(s)", triage.render_count(per, held))
+
+    def test_a_held_label_on_ordinary_work_is_still_counted(self):
+        per, held = triage.count_open([self.issue("kipi-system", "work", ("triage:held",))])
+        self.assertEqual((per["kipi-system"], held), (1, 0))
+
+    def test_the_cli_has_the_count_verb(self):
+        self.assertEqual(triage.build_parser().parse_args(["count"]).verb, "count")
+
+
+REHELD_AT = "2026-10-06T00:00:00Z"
+AFTER2 = "2026-10-09T00:00:00Z"
+
+
+class TestR1ARepeatRecurrenceIsPromotedNotHeldAgain(DedupScratch):
+    """ASK-7774: 11 of 13 alerts released on 2026-12-21 were held again in the same
+    run. The comment shapes are the real ones: hold note, re-entry note naming the
+    recurrence, the model's re-hold, then another "Still firing." repeat."""
+
+    def reheld(self, ident="ASK-1"):
+        msg = f"lane-h-digest: something odd ({ident})"
+        reentry = (f"{triage.REENTRY_MARKER}\nlinear-alert-triage.py returned this alert from "
+                   "triage:held to the nightly pool: it recurred since the hold (1 repeat comment(s)).")
+        a, notes = held(ident, msg, comments=[(AFTER, still_firing(2, msg)), ("2026-10-05T01:00:00Z", reentry),
+                                              (REHELD_AT, hold_note(None, None)),
+                                              (AFTER2, still_firing(3, msg))])
+        return a, notes
+
+    def test_second_recurrence_is_promoted_with_a_dor_and_no_model_call(self):
+        a, notes = self.reheld()
+        a_desc = a["description"]
+        b = board_with((a, notes))
+        _, seen, out, err = lane(b)
+        self.assertEqual(seen, [], "a repeat recurrence went to the model again")
+        labels = b.labels_of("ASK-1")
+        self.assertNotIn("triage:held", labels)
+        self.assertNotIn("needs-triage", labels)
+        desc = b.issues["ASK-1"]["description"]
+        self.assertIn("Definition of Ready", desc)
+        self.assertIn("### Acceptance criteria", desc)
+        self.assertNotEqual(desc, a_desc)
+        self.assertIn("ASK-1: PROMOTED (recurred after its holds)", out)
+        self.assertIn("1 promoted on a repeat recurrence", out)
+
+    def test_first_recurrence_still_reenters_for_the_model(self):
+        msg = "lane-h-digest: something odd (ASK-1)"
+        a, notes = held("ASK-1", msg, comments=[(AFTER, still_firing(2, msg))])
+        b = board_with((a, notes))
+        _, seen, out, _ = lane(b)
+        self.assertEqual(seen, ["ASK-1"], out)
+        self.assertNotIn("PROMOTED", out)
+
+    def test_dry_run_writes_nothing(self):
+        a, notes = self.reheld()
+        b = board_with((a, notes))
+        _, _, out, _ = lane(b, apply=False)
+        self.assertEqual(b.mutations(), [])
+        self.assertIn("WOULD PROMOTE", out)
+
+
+class TestR2TheDigestIsNeverHeldOrTriaged(DedupScratch):
+
+    def test_titles_match_alert_to_linear(self):
+        sink = _load("alert_to_linear_titles", "alert-to-linear.py")
+        self.assertEqual(triage.DIGEST_TITLES,
+                         (sink.DIGEST_TITLE, sink._PRECISION_DIGEST_PREFIX))
+
+    def test_a_held_digest_is_released_and_not_judged(self):
+        a, notes = held("ASK-7162")
+        a["title"] = triage.DIGEST_TITLES[0]
+        desc = a["description"]
+        b = board_with((a, notes))
+        _, seen, out, _ = lane(b)
+        self.assertEqual(seen, [])
+        self.assertNotIn("triage:held", b.labels_of("ASK-7162"))
+        self.assertEqual(b.issues["ASK-7162"]["description"], desc, "the digest was promoted")
+        self.assertIn("intake digest", b.comments["uuid-ASK-7162"][-1])
+
+    def test_a_failed_digest_unhold_is_a_failed_pass(self):
+        """PR #1383 review, major: the failure was swallowed and the pass exited 0."""
+        a, notes = held("ASK-7162")
+        a["title"] = triage.DIGEST_TITLES[0]
+        b = board_with((a, notes))
+        b.comment_ok = False            # the note does not post, so do_reenter raises
+        rc, _, _, err = lane(b)
+        self.assertIn("triage:held", b.labels_of("ASK-7162"))
+        self.assertEqual(rc, 1, err)
+        self.assertIn("DIGESTS: 1 held digest(s) not released", err)
+
+    def test_an_unheld_precision_digest_never_reaches_the_model(self):
+        a = state_alert("ASK-7900", "precision digest body")
+        a["title"] = triage.DIGEST_TITLES[1] + "critical-stall (ASK-7789)"
+        b = Board([a], team_labels=("owner:sana", "needs-triage", "triage:held"))
+        _, seen, _, _ = lane(b)
+        self.assertEqual(seen, [])
+        self.assertEqual(b.mutations(), [])
 
 
 if __name__ == "__main__":

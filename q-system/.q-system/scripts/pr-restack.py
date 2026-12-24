@@ -23,6 +23,12 @@ temp dir and removed at the end. `git -C` everywhere: a `cd` that fails silently
 falls back to the session's default cwd, which is how one session's git command
 lands in another session's checkout (feedback_cd_then_git_relocates_work).
 
+RE-REVIEW BUDGET. A merge to main changes the ground under every open PR that
+shares a file with it. Before the DIRTY-only filter, the script budgets those
+siblings, including clean ones, so the rebase and re-review cost is explicit.
+Each PR's own files are measured from its merge base with main, so a change that
+exists only on main is not billed to every branch.
+
 Usage:
     pr-restack.py [--dry-run] [--limit N] [--only 123,456]
 """
@@ -54,8 +60,128 @@ UNKNOWN_ATTEMPTS = 3
 # Overridable so the paired suite does not spend 20 real seconds sleeping.
 UNKNOWN_WAIT_SECONDS = int(os.environ.get("PR_RESTACK_UNKNOWN_WAIT", "10"))
 
+
+def merge_changed_files(root: str, sha: str) -> set[str]:
+    """Files this merge brought to main, measured against its first parent."""
+    r = run(["git", "-C", root, "diff", "--name-only", f"{sha}^1", sha])
+    if r.returncode != 0:
+        return set()
+    return {line for line in r.stdout.splitlines() if line}
+
+
+def branch_changed_files(root: str, base: str, ref: str) -> set[str] | None:
+    """Files changed on the branch alone, from its merge base with base."""
+    r = run(["git", "-C", root, "diff", "--name-only", f"{base}...{ref}"])
+    if r.returncode != 0:
+        return None
+    return {line for line in r.stdout.splitlines() if line}
+
+
+def review_budget(merge_files: set[str], prs: list[dict]) -> list[dict]:
+    """Open PRs sharing a file with the merge, each with the shared paths."""
+    budget = []
+    for pr in prs:
+        shared = sorted(set(merge_files) & set(pr.get("files") or set()))
+        if shared:
+            budget.append({"number": pr["number"],
+                           "headRefName": pr["headRefName"],
+                           "shared": shared})
+    return budget
+
+
+def collect_review_budget(root: str, base: str, prs: list[dict]) -> list[dict]:
+    """Read each open PR's own files, then price the siblings of base's change."""
+    merge_files = merge_changed_files(root, base)
+    siblings = []
+    for pr in prs:
+        files = branch_changed_files(root, base, "origin/" + pr["headRefName"])
+        if files is None:
+            continue
+        sibling = dict(pr)
+        sibling["files"] = files
+        siblings.append(sibling)
+    return review_budget(merge_files, siblings)
+
+
+def print_review_budget(budget: list[dict], base: str) -> None:
+    print("\n=== re-review budget: open PR(s) sharing files with %s's latest change ===" % base)
+    if not budget:
+        print("  none: no open PR shares a file with that change")
+    for item in budget:
+        print("  #%-4d %-48s shared: %s" % (
+            item["number"], item["headRefName"], ", ".join(item["shared"])))
+    print("budget %d PR(s): plan 15-20 minutes per PR for rebase and re-review"
+          % len(budget))
+
+
 LEGACY_MANIFEST = "q-system/.q-system/capability-manifest.json"
 FRAGMENT_DIR = "q-system/.q-system/capability"
+
+# The skeleton this script ships in. Its tracked .gitattributes declares the
+# append-only ledgers (`.prd-os/receipts.jsonl merge=union`).
+SKELETON_ATTRS = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.dirname(os.path.abspath(__file__))))), ".gitattributes")
+
+
+def skeleton_attrs_args() -> list[str]:
+    """The git flags that add the skeleton's attributes beneath a repo's own.
+
+    checkout-follow.py passes these to its merge too (ASK-7575), so which ledgers are
+    append-only is declared once, in the skeleton's .gitattributes."""
+    if not os.path.isfile(SKELETON_ATTRS):
+        return []
+    return ["-c", "core.attributesFile=" + SKELETON_ATTRS]
+
+
+def union_declared(wt: str, rel: str) -> bool:
+    """True when `rel` is merge=union in the repo, or, beneath it, in the skeleton.
+
+    WHY THE SKELETON LAYER (ASK-7759 wave 3). The restacks pr-owner ran on
+    2026-12-21 conflicted on .prd-os/receipts.jsonl in assafkip/ASK_AI_consultant
+    (#1048, #1051, #1060) and nowhere else. That repo is a kipi instance with the
+    prd-os ledger the skeleton ships, but it carries no .gitattributes at all
+    (`git check-attr merge` there: unspecified), because kipi-update.sh never
+    ships one. The skeleton's own file is passed as core.attributesFile, which is
+    the LOWEST layer: a repo's .gitattributes or .git/info/attributes still
+    decides, so a repo that says `-merge` for the path keeps its conflict.
+    """
+    r = run(["git", "-C", wt] + skeleton_attrs_args() + ["check-attr", "merge", "--", rel])
+    return r.returncode == 0 and r.stdout.strip().endswith(": merge: union")
+
+
+def resolve_union(wt: str, files: list[str]) -> list[str]:
+    """Resolve each conflicted merge=union file by keeping both sides' lines.
+
+    The result is main's file, then every line of the PR's file that main does
+    not already hold, each side in its own order, no line added twice. That is
+    what an append-only ledger means: no row replaces another. GitHub never runs
+    the union driver when it computes mergeability, so these PRs read
+    CONFLICTING until a merge like this one is pushed.
+
+    Only a file with both sides present is touched; a delete on either side stays
+    a conflict. Returns the files it resolved; anything else is left as it was.
+    """
+    done = []
+    for rel in files:
+        if not union_declared(wt, rel):
+            continue
+        ours = run(["git", "-C", wt, "show", ":2:" + rel])    # the PR head
+        theirs = run(["git", "-C", wt, "show", ":3:" + rel])  # origin/main
+        if ours.returncode != 0 or theirs.returncode != 0:
+            continue
+        main_lines = [x if x.endswith("\n") else x + "\n" for x in theirs.stdout.splitlines(True)]
+        seen = set(main_lines)
+        out = list(main_lines)
+        for x in ours.stdout.splitlines(True):
+            x = x if x.endswith("\n") else x + "\n"
+            if x not in seen:
+                seen.add(x)
+                out.append(x)
+        with open(os.path.join(wt, rel), "w") as fh:
+            fh.write("".join(out))
+        if run(["git", "-C", wt, "add", "--", rel]).returncode == 0:
+            done.append(rel)
+    return done
 
 
 def resolve_capability_manifest(wt: str, root: str, files: list[str]) -> str | None:
@@ -215,6 +341,11 @@ def main() -> int:
     prs = gh_json(["pr", "list", "--state", "open", "--limit", "200",
                    "--json", "number,headRefName,mergeStateStatus,title"])
     total_open = len(prs)
+    # Budget before ANY selection, including --only. The merge affects every
+    # sibling whether or not this run was asked to restack it, and a clean
+    # sibling still needs the review its old base did not contain.
+    budget = collect_review_budget(root, "origin/main", prs)
+    print_review_budget(budget, "origin/main")
     if args.only:
         want = {int(x) for x in args.only.split(",") if x.strip()}
         prs = [p for p in prs if p["number"] in want]
@@ -269,6 +400,7 @@ def main() -> int:
 
     merged, conflicted, failed, already, resolved = [], [], [], [], []
     version_fixed = []
+    union_fixed = []
     try:
         for pr in prs:
             n, ref = pr["number"], pr["headRefName"]
@@ -306,6 +438,16 @@ def main() -> int:
 
                 # Try the one automatic resolution there is. Everything else is
                 # a judgement call and stays one.
+                # An append-only ledger (merge=union) first: it has one right
+                # answer, both sides' rows, and it was the only conflict on 3 of
+                # the 4 restacks pr-owner ran on 2026-12-21 (ASK-7759).
+                union_ran = False
+                if files:
+                    unioned = resolve_union(wt, files)
+                    if unioned:
+                        union_ran = True
+                        union_fixed.append((n, ref, unioned))
+                        files = [f for f in files if f not in unioned]
                 # The version-only plugin.json class, tried first because it is
                 # the cheaper check and the two are independent.
                 if files:
@@ -337,7 +479,10 @@ def main() -> int:
                             # "6 of which 6 needed the capability fix" while 8
                             # branches had taken a version fix.
                             did_cap = capability_ran
-                            label = " +capfix" if did_cap else " +verfix"
+                            label = "".join(tag for on, tag in (
+                                (union_ran, " +unionfix"), (did_cap, " +capfix"),
+                                (bool(version_fixed and version_fixed[-1][0] == n), " +verfix"))
+                                if on) or " +verfix"
                             # `commit --no-verify`: the pre-commit hooks read the
                             # WORKING TREE, so another session's uncommitted file
                             # blocks this commit for reasons that have nothing to
@@ -355,9 +500,7 @@ def main() -> int:
                             if did_cap:
                                 resolved.append((n, ref))
                             if args.dry_run:
-                                merged.append((n, ref, "would push (%s)"
-                                               % ("capability fix" if did_cap
-                                                  else "version fix")))
+                                merged.append((n, ref, "would push (%s)" % label.strip()))
                                 continue
                             head = run(["git", "-C", wt, "rev-parse", "HEAD"]).stdout.strip()
                             p = run(["git", "-C", wt, "push", "origin",
@@ -423,6 +566,12 @@ def main() -> int:
         print("  #%-4d %s%s" % (n, ref, landed))
         for w in what:
             print("        " + w)
+    print("\n=== merge=union ledger conflict auto-resolved (both sides' lines kept) ===")
+    for n, ref, what in union_fixed:
+        landed = " (landed)" if n in restacked_nums else " (other conflicts remain)"
+        print("  #%-4d %s%s" % (n, ref, landed))
+        for w in what:
+            print("        " + w)
     print("\n=== capability-manifest conflict auto-resolved ===")
     for n, ref in resolved:
         print("  #%-4d %s" % (n, ref))
@@ -433,9 +582,10 @@ def main() -> int:
     # SAY HOW MANY WERE LOOKED AT, not only what was found. A count of findings
     # alone cannot distinguish "examined everything, found little" from
     # "examined almost nothing".
+    union_landed = sum(1 for n, _, _ in union_fixed if n in restacked_nums)
     print("\nexamined %d of %d open PR(s): restacked %d (%d needed the capability "
-          "fix, %d a plugin version), current %d, conflicted %d, failed %d"
-          % (len(prs), total_open, len(merged), len(resolved), ver_landed,
+          "fix, %d a plugin version, %d a union ledger), current %d, conflicted %d, failed %d"
+          % (len(prs), total_open, len(merged), len(resolved), ver_landed, union_landed,
              len(already), len(conflicted), len(failed)))
     if unknown:
         print("  WARNING: %d PR(s) never settled out of UNKNOWN after %d attempts "

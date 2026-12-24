@@ -888,7 +888,7 @@ def seeded_ledger(repo: Path, n_agree: int, n_total: int) -> None:
         finding_body = f"case {index}: distinct fixture objection"
         proc_add = subprocess.run(
             [sys.executable, str(SCRIPTS_DIR / "findings_writer.py"), "add",
-             PRD_ID, "--source", "codex-review"],
+             PRD_ID, "--source", "manual"],
             cwd=str(repo), capture_output=True, text=True,
             env={**os.environ, "CLAUDE_PROJECT_DIR": str(repo)},
             input=json.dumps([{"severity": "major", "body": finding_body}]),
@@ -1029,7 +1029,7 @@ def seed_override_pattern(repo: Path, count: int) -> None:
     for index in range(count):
         proc_add = subprocess.run(
             [sys.executable, str(SCRIPTS_DIR / "findings_writer.py"), "add",
-             PRD_ID, "--source", "codex-review"],
+             PRD_ID, "--source", "manual"],
             cwd=str(repo), capture_output=True, text=True,
             env={**os.environ, "CLAUDE_PROJECT_DIR": str(repo)},
             input=json.dumps([{"severity": "major",
@@ -1123,7 +1123,7 @@ class TestTriageIntegration:
     def test_set_disposition_with_reason_code_and_evidence(
             self, judgment_repo, run_findings_writer):
         assert run_findings_writer(
-            judgment_repo, "add", PRD_ID, "--source", "codex-review",
+            judgment_repo, "add", PRD_ID, "--source", "manual",
             stdin_text=json.dumps([{"severity": "minor",
                                     "body": "the owning defect"}]),
         ).returncode == 0  # finding-2, so the evidence ref resolves
@@ -1232,7 +1232,7 @@ class TestConcurrency:
         later, at a verify that append-only forbids repairing."""
         count = 6
         assert run_findings_writer(
-            judgment_repo, "add", PRD_ID, "--source", "codex-review",
+            judgment_repo, "add", PRD_ID, "--source", "manual",
             stdin_text=json.dumps([
                 {"severity": "major", "body": f"distinct objection {i}"}
                 for i in range(count - 1)]),
@@ -2057,6 +2057,38 @@ class TestJudgeRunnerClosesTheProductionGap:
         assert "--tools" in argv, argv
         assert argv[argv.index("--tools") + 1] == "", (
             f"tools must be disabled: {argv}")
+
+    def test_the_judge_loads_no_mcp_schema_and_no_skill_listing(self):
+        """ASK-6022. `--tools ""` removes built-in tools only. Measured
+        2026-11-30: with it alone the judge's first request was 763,955 tokens
+        (claude.ai connectors arrive from the login: Era Context 722k chars,
+        Notion 249k, Resend 329k...), 88 runs a week at about $13.6/day. The
+        judge calls no MCP tool and no skill, so both stay off: strict MCP with
+        an empty config, and no slash commands. Measured after: 40,942."""
+        jc = _load_module("jc_judge_lean", "judgment_compiler.py")
+        argv = jc._judge_argv("claude-opus-5")
+        assert "--strict-mcp-config" in argv, argv
+        assert "--mcp-config" in argv, argv
+        cfg = json.loads(argv[argv.index("--mcp-config") + 1])
+        assert cfg == {"mcpServers": {}}, cfg
+        assert "--disable-slash-commands" in argv, argv
+
+    def test_the_judge_reads_no_settings_sources(self):
+        """ASK-6022 round 2. The judge prompt is a closed world, but project
+        UserPromptSubmit hooks fire on `claude -p` and injected 10,108 chars
+        of out-of-packet context into it. `--setting-sources ""` loads no
+        user, project or local settings, so no hook can add to the prompt."""
+        jc = _load_module("jc_judge_nosettings", "judgment_compiler.py")
+        argv = jc._judge_argv("claude-opus-5")
+        assert "--setting-sources" in argv, argv
+        assert argv[argv.index("--setting-sources") + 1] == "", argv
+
+    def test_the_judge_leaves_no_session_transcript(self):
+        """ASK-6022 round 2. Each judge run wrote a transcript; 64 runs
+        measured 225 MB under the project dir. Nothing reads them back."""
+        jc = _load_module("jc_judge_nopersist", "judgment_compiler.py")
+        argv = jc._judge_argv("claude-opus-5")
+        assert "--no-session-persistence" in argv, argv
 
     def test_malformed_output_retries_then_fails_loudly(
             self, judgment_repo, tmp_path, judge_stub):

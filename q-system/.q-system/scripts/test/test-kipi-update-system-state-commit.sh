@@ -66,7 +66,7 @@ build() {
   mkdir -p "$sk/q-system/.q-system/scripts" "$sk/q-system/.q-system/state" \
            "$sk/q-system/hooks" "$sk/plugins/demo" "$sk/.claude/rules"
   for f in kipi-update.sh kipi-update-preserve-scan.py kipi-update-deletion-guard.py \
-           validate-separation.py; do
+           kipi-update-shipped-blobs.py validate-separation.py; do
     cp "$ROOT/$f" "$sk/$f"
   done
   cp "$ROOT/q-system/.q-system/scripts/propagation-leak-gate.py" \
@@ -135,7 +135,7 @@ assert_the_carve_out_clears_tracked_system_dirt() {
 
   out="$(bash "$sk/kipi-update.sh" 2>&1)" || true
 
-  if echo "$out" | grep -q "refusing to commit unrelated work"; then
+  if grep -q "refusing to commit unrelated work" <<<"$out"; then
     fail "the instance was refused over dirt the carve-out announced it handled:
 $(echo "$out" | grep -A12 -- '--- testinst')"
   fi

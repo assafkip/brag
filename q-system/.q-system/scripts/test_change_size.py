@@ -11,6 +11,7 @@ whose removal nothing notices is decoration.
 """
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -22,6 +23,7 @@ GATE_SRC = (HERE / "capability-gate.py").read_text()
 
 
 def load(src: str, name: str, tmp: Path):
+    tmp.mkdir(parents=True, exist_ok=True)
     f = tmp / f"{name}.py"
     f.write_text(src)
     spec = importlib.util.spec_from_file_location(name, f)
@@ -491,6 +493,7 @@ def repo(tmp_path):
     (scripts / "test").mkdir(parents=True)
     frags = root / "q-system/.q-system/capability/expected_tests"
     frags.mkdir(parents=True)
+    (root / "instance-registry.json").write_text("{}\n")  # skeleton-shaped: the machinery is its own
     (scripts / "widget.sh").write_text("echo 1\n")
     (scripts / "capability-gate.py").write_text("# stand-in\n")
     for name, body in (("test-widget.sh", "# names widget.sh\ntouch ran-widget\n"),
@@ -601,7 +604,7 @@ def test_a_run_that_executes_nothing_is_never_silently_green(gate, repo):
 # --------------------------------------------------------------- the mutants
 CS_MUTANTS = [
     ("the machinery escalator", "        if why:\n            escalators.append(why)", "        if False:\n            escalators.append(why)", case_escalator_beats_line_count),
-    ("imports scoped to app code", 'if line.startswith("+++") or is_test_path(current):', 'if line.startswith("+++"):', case_import_scoping),
+    ("imports scoped to app code", 'if line.startswith("+++") or is_test_path(current) or not own(current):', 'if line.startswith("+++"):', case_import_scoping),
     ("a comment is not an edge", 'if not l.lstrip().startswith("#"))', "if True)", case_comment_is_not_a_caller),
     ("the callers' tests run", "        for dep in dependents(path, live):", "        for dep in []:", None),
     ("a fixture is matched before it is skipped", "            if is_test_path(path):\n                direct |=", "            if False:\n                direct |=", case_fixture_reaches_its_owner),
@@ -656,3 +659,245 @@ def test_gate_mutants_are_killed(label, old, new, case, tmp_path, repo):
     mutant = load(GATE_SRC.replace(old, new, 1), "gate_mutant", tmp_path)
     with pytest.raises(AssertionError):
         case(mutant, repo)
+
+
+# ------------------------------------------- instance vs skeleton (ASK-4648)
+def _repo(tmp: Path, skeleton: bool, files: dict[str, str]) -> Path:
+    """A real throwaway git repo: base commit on `main`, then `files` on a branch."""
+    tmp.mkdir(parents=True, exist_ok=True)
+
+    def git(*a):
+        subprocess.run(["git", "-C", str(tmp), "-c", "user.email=t@t", "-c", "user.name=t", *a],
+                       check=True, capture_output=True)
+    git("init", "-q", "-b", "main")
+    (tmp / "README.md").write_text("x\n")
+    if skeleton:
+        (tmp / "instance-registry.json").write_text("{}\n")
+    git("add", "-A"); git("commit", "-qm", "base"); git("checkout", "-qb", "feat")
+    for rel, text in files.items():
+        f = tmp / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+    git("add", "-A"); git("commit", "-qm", "change")
+    return tmp
+
+
+SYNCED = {
+    "plugins/kipi-core/kipi-mcp/tests/conftest.py": "import pytest\n",
+    "q-system/.q-system/capability/declared_inert/control-file-propagate.py.json": "{}\n",
+}
+OWN5 = {"tools/own.py": "a = 1\nb = 2\nc = 3\nd = 4\ne = 5\n"}
+
+
+def case_instance_ignores_synced_files(cs, tmp_path):
+    v = cs.plan_for_repo(_repo(tmp_path, False, {**SYNCED, **OWN5}), "main")
+    assert (v["tier"], v["full_suite"], v["app_lines"]) == ("S", False, 5), v
+
+
+def case_skeleton_counts_synced_files(cs, tmp_path):
+    v = cs.plan_for_repo(_repo(tmp_path, True, {**SYNCED, **OWN5}), "main")
+    assert v["tier"] == "L" and v["full_suite"], v
+
+
+def case_instance_own_lines_still_count(cs, tmp_path):
+    v = cs.plan_for_repo(_repo(tmp_path, False, {"tools/own.py": "x = 1\n" * 200}), "main")
+    assert v["tier"] == "L" and v["app_lines"] == 200, v
+
+
+def case_instance_synced_code_is_not_app_lines(cs, tmp_path):
+    v = cs.plan_for_repo(_repo(tmp_path, False, {"plugins/kipi-core/lib.py": "x = 1\n" * 200}), "main")
+    assert v["tier"] == "S" and v["app_lines"] == 0, v
+
+
+def case_instance_owned_subtree_stays_own(cs, tmp_path):
+    # q-system/memory/ is excluded from the sync, so code there is the instance's.
+    v = cs.plan_for_repo(_repo(tmp_path, False, {"q-system/memory/own.py": "x = 1\n" * 200}), "main")
+    assert v["app_lines"] == 200 and v["tier"] == "L", v
+
+
+def case_instance_synced_import_is_not_an_escalator(cs, tmp_path):
+    v = cs.plan_for_repo(_repo(tmp_path, False, {"plugins/kipi-core/new.py": "import some_external_package\n"}), "main")
+    assert v["tier"] == "S" and not v["full_suite"], v
+
+
+def case_instance_edit_of_a_shipped_plugin_is_not_counted(cs, tmp_path):
+    v = cs.plan_for_repo(_repo(tmp_path, False, {"plugins/prd-os/scripts/x.py": "x = 1\n" * 200}), "main")
+    assert v["tier"] == "S" and v["app_lines"] == 0, v
+
+
+def case_instance_own_plugin_is_sized(cs, tmp_path):
+    v = cs.plan_for_repo(_repo(tmp_path, False, {"plugins/memory-lifecycle/lib.py": "x = 1\n" * 200}), "main")
+    assert v["tier"] == "L" and v["app_lines"] == 200, v
+
+
+def case_instance_own_plugin_conftest_is_machinery(cs, tmp_path):
+    v = cs.plan_for_repo(_repo(tmp_path, False, {"plugins/memory-lifecycle/conftest.py": "import pytest\n"}), "main")
+    assert v["full_suite"], v
+    v = cs.plan_for_repo(_repo(tmp_path / "s", False, {"plugins/kipi-core/conftest.py": "import pytest\n"}), "main")
+    assert not v["full_suite"], v
+
+
+def test_shipped_plugins_match_the_skeleton_plugins_dir(cs):
+    # Skeleton only: this file syncs to instances, where an own plugin makes the dir listing
+    # differ on purpose. The skeleton is the repo that holds instance-registry.json.
+    if not (HERE.parents[2] / "instance-registry.json").exists():
+        pytest.skip("instance: the skeleton's plugins/ is the source, not this tree")
+    # Same enumeration as kipi-update.sh managed_plugin_names(): bash */ skips dot dirs, pathlib's glob does not.
+    root = HERE.parents[2] / "plugins"
+    found = [p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")]
+    assert tuple(sorted(found)) == tuple(sorted(cs.SHIPPED_PLUGINS))
+
+
+@pytest.mark.parametrize("case", [case_instance_edit_of_a_shipped_plugin_is_not_counted, case_instance_own_plugin_is_sized, case_instance_own_plugin_conftest_is_machinery, case_instance_synced_import_is_not_an_escalator, case_instance_ignores_synced_files, case_skeleton_counts_synced_files,
+                                  case_instance_own_lines_still_count, case_instance_synced_code_is_not_app_lines,
+                                  case_instance_owned_subtree_stays_own])
+def test_instance_vs_skeleton(cs, tmp_path, case):
+    case(cs, tmp_path)
+
+
+def test_owned_subtrees_match_kipi_update_sh(cs):
+    import re
+    sh = (HERE.parents[2] / "kipi-update.sh").read_text()
+    body = re.search(r"^INSTANCE_OWNED_SUBTREES=\(\n(.*?)\n\)", sh, re.S | re.M).group(1)
+    assert tuple(body.split()) == cs.INSTANCE_OWNED_SUBTREES
+
+
+INST_MUTANTS = [
+    ("machinery of a synced file", "machinery_reason(path) if own(path) else None", "machinery_reason(path)", case_instance_ignores_synced_files),
+    ("app lines of a synced file", "if is_code(p) and own(p))", "if is_code(p))", case_instance_synced_code_is_not_app_lines),
+    ("imports of a synced file", "or not own(current):", ":", case_instance_synced_import_is_not_an_escalator),
+    ("skeleton is read from the registry", '(root / "instance-registry.json").exists()', "False", case_skeleton_counts_synced_files),
+    ("an instance-owned subtree stays own", "for o in INSTANCE_OWNED_SUBTREES)", "for o in ())", case_instance_owned_subtree_stays_own),
+    ("an own plugin is not synced", 'return path.split("/")[1] in SHIPPED_PLUGINS', "return True", case_instance_own_plugin_is_sized),
+    ("a shipped plugin is synced", 'return path.split("/")[1] in SHIPPED_PLUGINS', "return False", case_instance_edit_of_a_shipped_plugin_is_not_counted),
+    ("own plugin machinery fires", 'path.startswith("plugins/"):\n        return', 'path.startswith("plugins/"):\n        return True or', case_instance_own_plugin_conftest_is_machinery),
+    ("only synced prefixes are synced", "    if not path.startswith(SYNCED_PREFIXES):\n        return False\n", "", case_instance_own_lines_still_count),
+]
+
+
+@pytest.mark.parametrize("label,old,new,case", INST_MUTANTS, ids=[m[0] for m in INST_MUTANTS])
+def test_instance_mutants_are_killed(label, old, new, case, tmp_path):
+    assert old in CS_SRC, f"the mutant for '{label}' no longer matches the source"
+    mutant = load(CS_SRC.replace(old, new, 1), "cs_inst_mutant", tmp_path / "m")
+    with pytest.raises(AssertionError):
+        case(mutant, tmp_path / "r")
+
+
+# ------------------------------------------------- speed without a changed verdict (ASK-4648 2c)
+# THE ORACLE IS A COPY OF THE ORIGINAL REGEX, NOT cs.mentions. mentions() now has a
+# substring prefilter and the index replaces it inside plan(); comparing the new code to
+# itself would pass whatever either did.
+import re as _re
+
+
+def _oracle_mentions(text, path):
+    p = Path(path)
+    ns = [p.name] + ([p.stem] if p.suffix == ".py" and len(p.stem) >= 5 else [])
+    return any(_re.search(r"(?<![\w.-])" + _re.escape(n) + r"(?![\w-]|\.\w)", text) for n in ns)
+
+
+def _oracle_dir(text, d):
+    return _re.search(r"(?<![\w.-])" + _re.escape(d) + r"(?![\w.-])", text) is not None
+
+
+# Each text is a spelling the pattern must call right: end of sentence, a longer name,
+# a path prefix, a dotted suffix, a hyphen on either side, a space inside a name.
+_SPELLINGS = ["see widget.py.", "widget.py.bak", "widget.py-x", "x-widget.py", "widget.pyc",
+              "(widget.py)", "a/widget.py", "widget.py", "widget.py.\nnext", "widget.py..",
+              "widget.py.-", "my widget.py", "widget", "import widget", "widget.helper",
+              "x.widget.py", "WIDGET.py", "widget_lib.py", "tests/", "fixtures/widget-case/x"]
+_NAMES = ["scripts/widget.py", "scripts/my widget.py", "a/widget", "a/widget.py.bak",
+          "a/widget-x.py", "scripts/widget_lib.py", "tests/widget-case/x.json", "x/widget.helper"]
+_DIRS = ["widget", "widget-case", "my widget", "tests", "widget.py"]
+
+
+def case_index_matches_the_regexes(cs):
+    declared = {f"t{i}.sh": text for i, text in enumerate(_SPELLINGS)}
+    idx = cs.mention_index(declared)
+    for path in _NAMES:
+        want = {t for t, x in declared.items() if _oracle_mentions(x, path)}
+        got = cs.tests_mentioning(path, declared, idx)
+        assert got == want, (path, sorted(got ^ want))
+    for d in _DIRS:
+        want = {t for t, x in declared.items() if _oracle_dir(x, d)}
+        got = cs.tests_mentioning_dirs([d], declared, idx)
+        assert got == want, (d, sorted(got ^ want))
+
+
+def test_the_name_index_gives_the_regexes_answer(cs):
+    case_index_matches_the_regexes(cs)
+
+
+def test_the_substring_prefilter_gives_the_regexes_answer(cs):
+    for path in _NAMES:
+        for text in _SPELLINGS:
+            assert cs.mentions(text, path) == _oracle_mentions(text, path), (path, text)
+    for d in _DIRS:
+        for text in _SPELLINGS:
+            assert cs.mentions_dir(text, d) == _oracle_dir(text, d), (d, text)
+
+
+def case_plan_uses_the_index_not_a_test_by_path_loop(cs):
+    # A count, not a clock: 40 tests x 30 changed files must cost no per-test matcher
+    # builds when every name is plain, which was 1,200 pattern builds before.
+    calls = []
+    real = cs.mention_matcher
+    cs.mention_matcher = lambda *a, **k: calls.append(a) or real(*a, **k)
+    declared = {f"q-system/.q-system/scripts/test/test-{i}.sh": f"echo case{i} lib{i}.sh" for i in range(40)}
+    changed = [(f"q-system/.q-system/scripts/lib{i}.sh", 1) for i in range(30)]
+    v = cs.plan(changed, declared, {p: "x" for p, _ in changed})
+    assert not calls, f"{len(calls)} per-path matcher builds"
+    assert len(v["selected_tests"]) == 30, v["selected_tests"]
+
+
+def test_plan_asks_no_per_test_question_for_a_plain_name(cs):
+    case_plan_uses_the_index_not_a_test_by_path_loop(cs)
+
+
+def _git_ok(root, *a):
+    r = subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def test_the_last_30_merged_ranges_classify_identically_to_origin_main(tmp_path):
+    """Old path vs new path over this repo's own history. A ONE-SHOT PROOF, so it runs
+    only when KIPI_PARITY_OLD_REF names a ref from before the speed change. Without it
+    it would compare origin/main to itself and still cost 73s, over this file's 60s
+    timeout (PR #771 validate, 2026-11-12). The unit oracle and the mutants are the
+    standing guard. Rerun: KIPI_PARITY_OLD_REF=d1bc68a1 python3 -m pytest -q
+    q-system/.q-system/scripts/test_change_size.py -k last_30"""
+    ref = os.environ.get("KIPI_PARITY_OLD_REF")
+    if not ref:
+        pytest.skip("one-shot proof: set KIPI_PARITY_OLD_REF to a pre-change ref to run it")
+    top = _git_ok(HERE, "rev-parse", "--show-toplevel")
+    root = Path(top.strip()) if top else None
+    rel = "q-system/.q-system/scripts/change-size.py"
+    old_src = root and _git_ok(root, "show", f"{ref}:{rel}")
+    if not old_src:
+        pytest.skip(f"no {ref}:{rel} in this clone")
+    commits = (_git_ok(root, "log", f"--first-parent", "-n", "30", "--format=%H", ref) or "").split()
+    commits = [c for c in commits if _git_ok(root, "rev-parse", "--verify", "-q", f"{c}~1")]
+    if len(commits) < 30:
+        pytest.skip(f"only {len(commits)} usable ranges in this clone")
+    old = load(old_src, "cs_old_from_git", tmp_path)
+    new = load(CS_SRC, "cs_new", tmp_path)
+    for c in commits:
+        a, b = old.plan_for_repo(root, f"{c}~1", c), new.plan_for_repo(root, f"{c}~1", c)
+        assert a == b, (c, {k: (a[k], b[k]) for k in a if a[k] != b.get(k)})
+
+
+SPEED_MUTANTS = [
+    ("the index reads a dotted suffix", 'if run[k] == "." and (k + 1 == len(run) or run[k + 1] in ".-"):', "if False:", case_index_matches_the_regexes),
+    ("a name outside the run class keeps the regex", "        if _clean(n):\n            out |= index[0]", "        if True:\n            out |= index[0]", case_index_matches_the_regexes),
+    ("a directory is a whole run", "            dirs.setdefault(run, set()).add(path)", "            pass", case_index_matches_the_regexes),
+    ("plan reads the index", "        direct = tests_mentioning(path, declared, mention_idx)", "        direct = set()", case_one_line),
+    ("plan does not rebuild per test", "        direct = tests_mentioning(path, declared, mention_idx)", "        direct = {t for t, x in declared.items() if mention_matcher(path)(x)}", case_plan_uses_the_index_not_a_test_by_path_loop),
+]
+
+
+@pytest.mark.parametrize("label,old,new,case", SPEED_MUTANTS, ids=[m[0] for m in SPEED_MUTANTS])
+def test_speed_mutants_are_killed(label, old, new, case, tmp_path):
+    assert CS_SRC.count(old) == 1, f"the mutant for '{label}' no longer matches exactly once"
+    mutant = load(CS_SRC.replace(old, new, 1), "cs_speed_mutant", tmp_path)
+    with pytest.raises(AssertionError):
+        case(mutant)

@@ -19,6 +19,8 @@ WHAT IT SEES, and what it does not, stated so its silence reads right:
        which is the right side to err on. A caller that assembles `claude -p`
        inside a shell string is NOT seen. A file this Python cannot parse
        falls back to the text shape of the argv element.
+       A list whose program is PROVEN to be another one (`git commit-tree T -p P`)
+       is dropped; a program this scanner cannot resolve is still counted.
   .sh  a logical line (backslash continuations joined) split at pipes and
        list operators outside quotes; a segment counts when the token in
        command position (past `NAME=value` and known wrappers such as env,
@@ -48,7 +50,15 @@ from pathlib import Path
 _TEST_DIR = re.compile(r"(^|/)(tests?|test)/|(^|/)test[_-]")
 _SCRATCH = re.compile(r"^\.review-")
 _PY_TEXT = re.compile(r"""(,|\[|\()\s*["'](-p|--print)["']""")
-_CLAUDE_WORD = re.compile(r"\bclaude\b", re.I)
+# "Does this quoted string hold a claude invocation at all?" -- the guard that
+# decides whether to descend into a `bash -c "..."` body or a `${VAR-...}`
+# default. The door has to be in here as well as in _BINARY_TOKEN (ASK-4311):
+# `\bclaude\b` does NOT match `$FLEET_CLAUDE`, because `_` is a word character so
+# there is no boundary before CLAUDE. Teaching only _BINARY_TOKEN left the
+# scanners still blind to the worker and the reviewer, whose calls live inside
+# exactly those quoted bodies. Measured: before this line, both files reported
+# zero claude-call segments.
+_CLAUDE_WORD = re.compile(r"\bclaude\b|fleet-claude\.sh|\$\{?FLEET_CLAUDE\}?", re.I)
 # Shell is read as TOKENS, not as one regex over the line (PR #413 round 4: the
 # nested-optional pattern backtracked exponentially, 16.8 s on a 24-flag line,
 # inside a pre-push gate with no timeout). A command segment ends at a pipe or
@@ -56,7 +66,59 @@ _CLAUDE_WORD = re.compile(r"\bclaude\b", re.I)
 # in `/claude`, or a `$CLAUDE*` variable, and the call flag is any later token
 # that is exactly -p or --print. Quotes around the tokens are stripped, which is
 # how a `bash -c "... claude -p \"$1\""` string is seen.
-_BINARY_TOKEN = re.compile(r"""^["'`(]*((\S*/)?claude|\$\{?CLAUDE[A-Z_]*\}?)["'`)]*$""")
+# THE FLEET DOOR IS ALSO A CLAUDE CALL (ASK-4311). `fleet-claude.sh` execs
+# `claude -p` with an Ultra Console API key in the child's env, so a line reading
+# `$FLEET_CLAUDE -p ...` spends exactly as much as a bare `claude -p` does. Until
+# it was listed here the scanners could not see it at all: moving the worker and
+# the reviewer onto the door removed the token `claude` from those lines, and
+# both the subscription-only guard and the call-site inventory went quiet on the
+# two highest-volume sites in the fleet. A gate that stops seeing its biggest
+# subject reads exactly like a gate with nothing to report.
+_FLEET_DOOR = re.compile(
+    r"""^["'`(]*((\S*/)?fleet-claude\.sh|\$\{?FLEET_CLAUDE\}?)["'`)]*$""")
+_BINARY_TOKEN = re.compile(
+    r"""^["'`(]*((\S*/)?claude|\$\{?CLAUDE[A-Z_]*\}?"""
+    r"""|(\S*/)?fleet-claude\.sh|\$\{?FLEET_CLAUDE\}?)["'`)]*$""")
+
+
+def is_fleet_door(token: str) -> bool:
+    """Is this command token the one metered, keyed door to a fleet `claude -p`?
+
+    A caller that runs the door needs no `env -u ANTHROPIC_API_KEY`: the door is
+    the only thing allowed to put a key in a child's environment, and it is the
+    only thing that records what the run cost.
+    """
+    return bool(_FLEET_DOOR.match(token or ""))
+
+
+# THE PYTHON DOOR (ASK-4311). q-system/.q-system/scripts/fleet_door.py is the
+# Python front end of the same metered door: `fleet_door.run(argv, actor)` and
+# `fleet_door.run_for_caller(argv, actor)` spawn the call, and
+# `fleet_door.runner(actor)` / `runner_for_caller(actor)` are the drop-ins a
+# caller hands to lean_call.run(runner=) or prompt_render.run_model(run=). The
+# module name is matched exactly, never an alias: a call this cannot name reads
+# as an ordinary subprocess call, which the subscription guard then judges on its
+# env=, so an unrecognised door fails toward a red line rather than a pass.
+PY_DOOR_MODULE = "fleet_door"
+PY_DOOR_CALLS = frozenset({"run", "run_for_caller"})
+PY_DOOR_RUNNERS = frozenset({"runner", "runner_for_caller"})
+
+
+def _door_attr(node, names) -> bool:
+    return (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+            and node.value.id == PY_DOOR_MODULE and node.attr in names)
+
+
+def is_py_fleet_door_call(node) -> bool:
+    """Is this ast.Call a model call routed through the Python fleet door?"""
+    if not isinstance(node, ast.Call):
+        return False
+    if _door_attr(node.func, PY_DOOR_CALLS):
+        return True
+    return any(k.arg in ("runner", "run") and isinstance(k.value, ast.Call)
+               and _door_attr(k.value.func, PY_DOOR_RUNNERS) for k in node.keywords)
+
+
 _FLAG_TOKEN = re.compile(r"""^["'`]*(-p|--print)["'`\\]*$""")
 _ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _SHELLS = {"bash", "sh", "zsh", "dash", "ksh"}
@@ -94,6 +156,214 @@ def _is_dash_p(node) -> bool:
     return isinstance(node, ast.Constant) and node.value in ("-p", "--print")
 
 
+# Programs with a -p of their own. Not ssh, env or a shell: those run another program,
+# and `["ssh", host, "claude", "-p", x]` is a model call.
+_OTHER_PROGRAMS = frozenset({"git", "ps", "mkdir", "lsof"})
+_PROGRAM_HELPER_DEPTH = 4
+
+
+def _rule_a_literal(node) -> bool:
+    """A list or tuple whose first constant names a program that is not the model."""
+    if not isinstance(node, (ast.List, ast.Tuple)) or not node.elts:
+        return False
+    first = node.elts[0]
+    return (isinstance(first, ast.Constant) and isinstance(first.value, str)
+            and first.value.rsplit("/", 1)[-1] in _OTHER_PROGRAMS)
+
+
+# ASK-2201: a git call in worktree-reaper.py was read as a claude call and cost
+# two pull requests a review round each; the old way out was to reword the file.
+def other_program_argvs(tree) -> set:
+    """ids of the list/tuple literals in `tree` whose program is proven not to be the model."""
+    parent = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[child] = node
+
+    module_defs = {}
+    all_defs = {}
+    for node in getattr(tree, "body", []):
+        if isinstance(node, ast.FunctionDef):
+            module_defs.setdefault(node.name, []).append(node)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            all_defs[node.name] = all_defs.get(node.name, 0) + 1
+
+    assigned = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            assigned.add(node.id)
+        elif isinstance(node, ast.ClassDef):
+            assigned.add(node.name)
+        elif isinstance(node, ast.arg):
+            assigned.add(node.arg)  # an injected runner can carry the helper's name
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                if isinstance(node, ast.Import):
+                    assigned.add(alias.asname or alias.name.split(".")[0])
+                else:
+                    assigned.add(alias.asname or alias.name)
+
+    def enclosing_function(node):
+        cur = parent.get(node)
+        while cur is not None:
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                return cur
+            cur = parent.get(cur)
+        return None
+
+    def in_fstring(node):
+        cur = parent.get(node)
+        while cur is not None:
+            if isinstance(cur, ast.JoinedStr):
+                return True
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Module)):
+                return False
+            cur = parent.get(cur)
+        return False
+
+    def vararg_ok(fn, name, depth):
+        loads = []
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Name) or node.id != name:
+                continue
+            if enclosing_function(node) is not fn:
+                return False
+            if not isinstance(node.ctx, ast.Load):
+                return False
+            loads.append(node)
+        if not loads:
+            return False
+        forwarded = False
+        for node in loads:
+            up = parent.get(node)
+            if isinstance(up, ast.Starred) and up.value is node:
+                container = parent.get(up)
+                if _rule_a_literal(container):
+                    forwarded = True
+                    continue
+                if (isinstance(container, ast.Call)
+                        and any(arg is up for arg in container.args)
+                        and helper_call_ok(container, up, depth + 1)):
+                    forwarded = True
+                    continue
+                return False
+            if isinstance(up, ast.Subscript) and up.value is node and in_fstring(up):
+                continue
+            return False
+        return forwarded
+
+    def helper_call_ok(call, star, depth):
+        if depth > _PROGRAM_HELPER_DEPTH or not isinstance(call.func, ast.Name):
+            return False
+        defs = module_defs.get(call.func.id, [])
+        if len(defs) != 1 or all_defs.get(call.func.id) != 1 or call.func.id in assigned:
+            return False
+        fn = defs[0]
+        if fn.args.vararg is None or fn.decorator_list:
+            return False
+        try:
+            index = next(i for i, arg in enumerate(call.args) if arg is star)
+        except StopIteration:
+            return False
+        prefix = call.args[:index]
+        if any(isinstance(arg, ast.Starred) for arg in prefix):
+            return False
+        positional = list(fn.args.posonlyargs) + list(fn.args.args)
+        if len(prefix) < len(positional):
+            return False
+        return vararg_ok(fn, fn.args.vararg.arg, depth)
+
+    def load_ok(node):
+        up = parent.get(node)
+        if not (isinstance(up, ast.Starred) and up.value is node):
+            return False
+        container = parent.get(up)
+        if _rule_a_literal(container):
+            return True
+        return (isinstance(container, ast.Call)
+                and any(arg is up for arg in container.args)
+                and helper_call_ok(container, up, 0))
+
+    def name_is_safe(fn, name):
+        if not name:
+            return False
+        args = fn.args
+        params = {a.arg for a in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs)}
+        if args.vararg:
+            params.add(args.vararg.arg)
+        if args.kwarg:
+            params.add(args.kwarg.arg)
+        if name in params:
+            return False
+        plain_assignment = False
+        loads = []
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Name) and node.id == name:
+                if enclosing_function(node) is not fn:
+                    return False
+                if isinstance(node.ctx, ast.Load):
+                    loads.append(node)
+                elif not isinstance(node.ctx, ast.Store):
+                    return False
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) \
+                    and node is not fn and node.name == name:
+                return False
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                for alias in node.names:
+                    bound = (alias.asname or alias.name.split(".")[0]) \
+                        if isinstance(node, ast.Import) else (alias.asname or alias.name)
+                    if bound == name:
+                        return False
+        for node in ast.walk(fn):
+            if enclosing_function(node) is not fn:
+                continue
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                if any(isinstance(t, ast.Name) and t.id == name for t in targets):
+                    if not isinstance(node.value, (ast.List, ast.Tuple)):
+                        return False
+                    plain_assignment = plain_assignment or not isinstance(node, ast.AugAssign)
+            elif isinstance(node, ast.Name) and node.id == name \
+                    and isinstance(node.ctx, ast.Store):
+                up = parent.get(node)
+                direct = ((isinstance(up, ast.Assign) and node in up.targets)
+                          or (isinstance(up, ast.AnnAssign) and up.target is node)
+                          or (isinstance(up, ast.AugAssign) and up.target is node))
+                if not direct:
+                    return False
+        if not plain_assignment or not loads:
+            return False
+        return all(load_ok(node) for node in loads)
+
+    def rule_b_literal(node):
+        up = parent.get(node)
+        if isinstance(up, ast.Assign) and up.value is node:
+            if not up.targets or any(not isinstance(t, ast.Name) for t in up.targets):
+                return False
+            names = [t.id for t in up.targets]
+        elif isinstance(up, ast.AnnAssign) and up.value is node \
+                and isinstance(up.target, ast.Name):
+            names = [up.target.id]
+        elif isinstance(up, ast.AugAssign) and up.value is node \
+                and isinstance(up.target, ast.Name):
+            names = [up.target.id]
+        else:
+            return False
+        fn = enclosing_function(node)
+        if fn is None:
+            return False
+        return all(name_is_safe(fn, name) for name in names)
+
+    proven = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.List, ast.Tuple)):
+            continue
+        if _rule_a_literal(node) or rule_b_literal(node):
+            proven.add(id(node))
+    return proven
+
+
 def py_calls(text: str) -> bool:
     """Does this Python source build an argv that runs the model headless?"""
     if not _CLAUDE_WORD.search(text):
@@ -102,8 +372,9 @@ def py_calls(text: str) -> bool:
         tree = ast.parse(text)
     except SyntaxError:
         return bool(_PY_TEXT.search(text))
+    other = other_program_argvs(tree)
     for node in ast.walk(tree):
-        if not isinstance(node, (ast.List, ast.Tuple)):
+        if not isinstance(node, (ast.List, ast.Tuple)) or id(node) in other:
             continue
         elts = node.elts
         # -p first, the binary prepended elsewhere: counts when something after
@@ -291,6 +562,51 @@ def sh_calls(text: str) -> bool:
         if _line_calls(line):
             return True
     return False
+
+
+# NON-CLAUDE AGENT LAUNCHES (RULE-2026-12-19-ROUTE, ASK-7393). The scan used to list
+# "opencode, codex exec" as unscanned, so a build or review path could leave Claude for
+# a binary nobody counted, or bypass fleet-run.sh, and read as coverage. These match a
+# launch on a non-comment logical line: the binary word (a path, a quoted `$VAR` named
+# for it, or a Python argv string) followed by its run verb. A docstring that quotes a
+# launch is an over-count, the safe side: it gets a NOT-TICKET row, never silence.
+_OTHER_LAUNCH = {
+    "opencode": re.compile(r"""opencode[A-Z_]*["'`}]*\s*,?\s*["']?run\b""", re.I),
+    "codex": re.compile(r"""codex[A-Z_]*["'`}]*\s*,?\s*["']?exec\b""", re.I),
+    "bedrock": re.compile(r"""bedrock-runtime\b|bedrock_review\.py["']?\s*,?\s*["']?(review|probe)\b"""),
+}
+
+
+def launch_kinds(text: str, is_py: bool = False) -> set:
+    """Which agent binaries this source launches: claude (the existing detector), opencode,
+    codex, bedrock. echo/printf lines are mentions, not launches."""
+    kinds = set()
+    if (py_calls(text) if is_py else sh_calls(text)):
+        kinds.add("claude")
+    for line in _logical_lines(text):
+        if line.lstrip().startswith("#") or _SH_PRINTS.match(line):
+            continue
+        for kind, rx in _OTHER_LAUNCH.items():
+            if rx.search(line):
+                kinds.add(kind)
+    return kinds
+
+
+def agent_sites(root: Path) -> dict:
+    """{repo-relative path: sorted kinds} for every tracked .py/.sh outside test and scratch
+    directories that launches any agent. The input of tests/test_ticket_route.py."""
+    out = {}
+    for rel in tracked(root):
+        if _TEST_DIR.search(rel) or _SCRATCH.search(rel):
+            continue
+        try:
+            text = (root / rel).read_text(errors="replace")
+        except OSError:
+            continue
+        kinds = launch_kinds(text, rel.endswith(".py"))
+        if kinds:
+            out[rel] = sorted(kinds)
+    return out
 
 
 def tracked(root: Path) -> list[str]:

@@ -88,7 +88,7 @@ def _py_names_the_door(text: str) -> bool:
     return False
 UNSCANNED = [
     "cloud routines (they run off this machine)",
-    "binaries not named claude (opencode, codex exec, the anthropic SDK)",
+    "the anthropic SDK called in-process, and an agent launched through a variable not named for its binary (opencode, codex exec and bedrock launches are listed under other_agents since ASK-7393)",
     "claude -p assembled inside a shell string in Python",
     "a .py file with both a gated and a direct call (the gated check is per file)",
     "test directories and untracked files (call_sites skips them)",
@@ -118,7 +118,7 @@ def is_linked_worktree(top: Path) -> bool:
 
 
 def scan(checkouts: list[Path]) -> dict:
-    ungated, total, errors = [], 0, []
+    ungated, total, errors, others = [], 0, [], []
     for top in checkouts:
         try:
             sites, n = ungated_in(top)
@@ -127,8 +127,15 @@ def scan(checkouts: list[Path]) -> dict:
             continue
         total += n
         ungated += [{"checkout": str(top), "path": p} for p in sites]
+        # Listed, not alerted (ASK-7393): the fingerprint stays the ungated set, so this
+        # adds what the scan can see without filing a ticket for every opencode site.
+        try:
+            others += [{"checkout": str(top), "path": p, "kinds": k}
+                       for p, k in sorted(cs.agent_sites(top).items()) if k != ["claude"]]
+        except RuntimeError:
+            pass  # the same checkout already failed above and sits in errors
     return {"checkouts": len(checkouts), "sites": total, "ungated": ungated,
-            "errors": errors, "unscanned": UNSCANNED}
+            "other_agents": others, "errors": errors, "unscanned": UNSCANNED}
 
 
 def fingerprint(report: dict) -> str:
@@ -137,6 +144,14 @@ def fingerprint(report: dict) -> str:
     # read nothing would look like a clean, quiet day forever (PR #506 review).
     keys += sorted(f"error|{e['checkout']}" for e in report["errors"])
     return hashlib.sha256("\n".join(keys).encode()).hexdigest()
+
+
+def _registry_default() -> Path:
+    """The registry this job reads (ASK-7062). KIPI_INSTANCE_REGISTRY wins: kipi-job-pinned.sh
+    sets it to the primary checkout's copy, which holds machine-local rows origin never
+    carries, so a pinned run does not skip an active instance."""
+    override = os.environ.get("KIPI_INSTANCE_REGISTRY")
+    return Path(override) if override else ROOT / "instance-registry.json"
 
 
 def main(argv=None) -> int:
@@ -150,7 +165,7 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     home = Path(os.path.expanduser("~"))
     state_dir = Path(a.state_dir) if a.state_dir else home / ".config" / "kipi" / "fleet-model-gate-scan"
-    registry = Path(a.registry) if a.registry else ROOT / "instance-registry.json"
+    registry = Path(a.registry) if a.registry else _registry_default()
     # Same default as the sibling scan, so the two read one population.
     projects = Path(a.projects_root) if a.projects_root else home / "projects"
     checkouts = [c for c in ffss.local_checkouts(registry, projects) if not is_linked_worktree(c)]

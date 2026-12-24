@@ -22,6 +22,16 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import run_type  # noqa: E402
+
+# At import, not in conftest or setUpModule (ASK-6020, PR #953 round 3): the manifest
+# declares this file `runner: python3`, so `python3 test_turn_classifier.py` never
+# loads conftest.py. Inside a fleet job should_inject() read the inherited
+# KIPI_AGENT and 17 of 24 went red while CI stayed green. Import time runs under
+# every runner. test_run_type.TestOwningTestsHoldInAFleetJob fails if this goes.
+for _k in run_type.FLEET_ENV:
+    os.environ.pop(_k, None)
+
 import turn_classifier as tc  # noqa: E402
 
 NOTIFICATION = (
@@ -154,7 +164,11 @@ class TestClassifier(unittest.TestCase):
         lessons = HERE.parent.parent / "lessons"
         if not lessons.is_dir():
             self.skipTest("no lessons corpus in this checkout")
-        biggest = max(len(p.read_bytes()) for p in lessons.glob("*.md"))
+        # README.md is the corpus's authoring instruction, not a lesson;
+        # lessons-inject.py skips it (K5 grew it to 5986 bytes and this
+        # test, which globbed it, went red on a file that is never injected).
+        biggest = max(len(p.read_bytes()) for p in lessons.glob("*.md")
+                      if p.name != "README.md")
         self.assertLess(biggest + 600, tc.SHARES["lessons-inject"])
 
     def test_turn_cap_is_the_sum_of_shares(self):

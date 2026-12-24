@@ -6,10 +6,17 @@
 # runs the issue normally. Tick 2: another issue's fresh Codex outage claim is
 # live. The issue must still run: its note belonged to an outage that ended.
 set -uo pipefail
+# This suite stubs `claude` as the runner, so it asks for the Claude seat out loud;
+# without it the build and review route (RULE-2026-12-19-ROUTE, ASK-7393) would send
+# the run to fleet-run.sh and Bedrock. model_route.py reads this.
+export KIPI_ROUTE_SEAT=claude
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../.." && pwd)"
 WORKER="$ROOT/q-system/.q-system/scripts/linear-worker.sh"
 
 WORK="$(mktemp -d)"
+# The free disk of this Mac decides nothing here (ASK-7562): the worker reads a floor of 0.
+printf '{"refuse_worktree_below_gb": 0}' > "$WORK/reaper.json"
+export KIPI_WORKTREE_REAPER_CONFIG="$WORK/reaper.json"
 cleanup() { kill "${SRV_PID:-}" 2>/dev/null; /bin/rm -rf "$WORK"; }
 trap cleanup EXIT
 
@@ -72,7 +79,7 @@ printf '%s\n' "You've hit your weekly limit - resets Sep 22 at 2pm (America/Los_
 exit 0
 SH
 
-mkrepo() { mkdir -p "$1"; git init --quiet --bare "$1/origin.git"; git init --quiet "$1/kipi-system"
+mkrepo() { mkdir -p "$1"; git init --quiet --bare "$1/origin.git" && git -C "$1/origin.git" symbolic-ref HEAD refs/heads/main; git init --quiet "$1/kipi-system"
   git -C "$1/kipi-system" config user.email t@t; git -C "$1/kipi-system" config user.name t
   : > "$1/kipi-system/seed"; git -C "$1/kipi-system" add seed
   git -C "$1/kipi-system" commit --quiet -m seed
@@ -97,11 +104,18 @@ dry() {
 }
 flag() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("ASK-811",{}).get(sys.argv[2],""))' "$STATE/linear-worker-attempts.json" "$1" 2>/dev/null; }
 mkdir -p "$STATE/codex-outage/env-alert.claim"
+mkdir -p "$STATE/codex-outage/asked-by"; : > "$STATE/codex-outage/asked-by/ASK-811"  # its own failure, or D1 holds nothing (ASK-3817)
 printf 'pid=1 claimed_at=now epoch=%s\n' "$(date +%s)" > "$STATE/codex-outage/env-alert.claim/holder"
+# Evidence for the driver's FAIL line (ASK-6627): the ledger as it stands and the
+# tail of what the worker said, per dry run. Printed every time, asserted never.
+evidence() { echo "=== ledger after $1: $(tr -d '\n ' < "$STATE/linear-worker-attempts.json" 2>/dev/null | cut -c1-200)"
+  echo "=== worker tail $1: $(tail -3 "$WORK/tick$1.out" 2>/dev/null | cut -c1-160 | tr '\n' '|')"; }
 dry D1
+evidence D1
 echo "=== dry run under a live claim wrote env_halt: $( [ -n "$(flag env_halt)" ] && echo yes || echo no)   (expected no)"
 mv "$STATE/codex-outage/env-alert.claim" "$WORK/claim-aside"
 dry D2
+evidence D2
 echo "=== dry run with no claim cleared the note: $( [ "$(flag codex_outage_noted)" = "True" ] && echo no || echo yes)   (expected no)"
 for TICK in 1 2; do
   if [ "$TICK" = 2 ]; then

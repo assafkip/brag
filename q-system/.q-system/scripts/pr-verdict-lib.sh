@@ -22,6 +22,8 @@ if ! declare -F artifact_key >/dev/null 2>&1; then
   # shellcheck source=repo-slug-lib.sh
   . "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/repo-slug-lib.sh"
 fi
+# Where spec-merge-gate.py sits, resolved once at source time (automerge_arm cds).
+_PV_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # extract_verdict <review-file>
 # Prints APPROVE | APPROVE WITH NITS | REQUEST CHANGES | BLOCK, or nothing if
@@ -95,21 +97,36 @@ extract_verdict() {
   local f="$1"
   [ -s "$f" ] || return 0
   awk '
+    # REQUEST CHANGES is tested before APPROVE, so "REQUEST_CHANGES (not approve)"
+    # can never read as an approval. Underscore and hyphen spellings are the same
+    # token: an unrecognised REQUEST_CHANGES read as unstated before.
     function leading_token(s,   t) {
       sub(/^[[:space:]*_]+/, "", s)
-      if (s ~ /^APPROVE WITH NITS/) return "APPROVE WITH NITS"
-      if (s ~ /^REQUEST CHANGES/)   return "REQUEST CHANGES"
+      if (s ~ /^APPROVE[[:space:]_-]+WITH[[:space:]_-]+NITS/) return "APPROVE WITH NITS"
+      if (s ~ /^REQUEST[[:space:]_-]+CHANGES/)               return "REQUEST CHANGES"
       if (s ~ /^APPROVE/)           return "APPROVE"
       if (s ~ /^BLOCK/)             return "BLOCK"
       return ""
     }
+    # CASE-FOLDED (sp-49300a03, ASK-2551). Only an upper-case VERDICT and upper-case
+    # tokens matched, so "**Verdict:** REQUEST CHANGES" and "verdict: approve with
+    # nits" read as unstated, and unstated posts state=failure on a clean review.
+    # The fold is not free: "verdict" is a common English word. So a marker that is
+    # not upper case in the source counts only in statement shape -- a colon after
+    # it, or a bare heading line. "This verdict approves nothing" stays unstated.
     {
-      line = $0
+      line = toupper($0)
       gsub(/BLOCKERS?/, "", line)
+      marker = ($0 ~ /VERDICT/) || (line ~ /VERDICT[*_]*[[:space:]]*:/) \
+               || (line ~ /^[[:space:]#*_]*VERDICT[[:space:]*_:]*$/)
     }
     # Under a bare heading the FIRST non-blank line decides, and it decides either
     # way: prose there is not a verdict, it is a heading with no statement under
     # it. Continuing to scan would walk into the next paragraph.
+    # A line that is itself a marker is a statement, not the answer under a heading: it
+    # falls through to the marker rule. Consuming it dropped "## Verdict" then
+    # "**VERDICT: REQUEST CHANGES**", and an earlier quoted APPROVE won (PR #1197 r1).
+    awaiting && marker { awaiting = 0 }
     awaiting {
       if (line ~ /^[[:space:]]*$/) next
       awaiting = 0
@@ -117,11 +134,19 @@ extract_verdict() {
       if (t != "") found = t
       next
     }
-    line ~ /VERDICT/ {
-      rest = line
-      sub(/^.*VERDICT[*_]*[[:space:]]*:?[[:space:]]*/, "", rest)
-      t = leading_token(rest)
-      if (t != "") { found = t; next }
+    # FIRST STATEMENT ON THE LINE, NOT THE LAST WORD. After the fold, prose
+    # "verdict" later on the same line is a second VERDICT, and a greedy match
+    # landed on it: "**VERDICT: REQUEST CHANGES** (... a wrong verdict ...)" read
+    # unstated on the real ASK_AI_consultant PR #211 review. Walk the occurrences
+    # left to right; the stated one comes first, as the r4 qualifier rule says.
+    marker {
+      rest = line; t = ""
+      while (match(rest, /VERDICT[*_]*[[:space:]]*:?[[:space:]]*/)) {
+        rest = substr(rest, RSTART + RLENGTH)
+        t = leading_token(rest)
+        if (t != "") { found = t; break }
+      }
+      if (t != "") next
       # Bare marker: nothing but punctuation/emphasis left on the line.
       if (rest ~ /^[[:space:]*_:#-]*$/) awaiting = 1
     }
@@ -364,10 +389,10 @@ verdict_from_findings() {
   local f="$1" block
   [ -s "$f" ] || return 0
   block="$(findings_block "$f")"
-  printf '%s' "$block" | grep -q '^FINDINGS:' || return 0
-  if   printf '%s' "$block" | grep -qE '^blocker\|';    then printf 'BLOCK'
-  elif printf '%s' "$block" | _blocking_majors | grep -q .; then printf 'REQUEST CHANGES'
-  elif printf '%s' "$block" | grep -qE '^(major|minor|nit)\|'; then printf 'APPROVE WITH NITS'
+  grep -q '^FINDINGS:' <<<"$block" || return 0
+  if   grep -qE '^blocker\|' <<<"$block";    then printf 'BLOCK'
+  elif [ -n "$(printf '%s' "$block" | _blocking_majors)" ]; then printf 'REQUEST CHANGES'
+  elif grep -qE '^(major|minor|nit)\|' <<<"$block"; then printf 'APPROVE WITH NITS'
   # An empty block deriving APPROVE is a DELIBERATE contract, pinned by name in
   # test-severity-floor.sh: a round 2 that refutes everything must be able to land,
   # or approved PRs wedge forever. ASK-312 tried removing it and collided with that
@@ -494,13 +519,44 @@ automerge_from_record() {
 #   AUTOMERGE_ARM_STATE  armed | unarmed | unknown   ("" when <pr> is empty)
 #   AUTOMERGE_ARM_NEW    1 when THIS call armed it, 0 otherwise
 #   AUTOMERGE_ARM_ERR    gh's own refusal, one line, "" when it armed
+#   AUTOMERGE_ARM_HELD   1 when a HOLD kept it unarmed rather than a gh refusal:
+#                        spec-merge-gate.py refused (exit 2), or the PR is a draft
+#   AUTOMERGE_ARM_DRAFT  1 when the hold is the draft one (ASK-7137), else ""
 # Three states, never two: an empty probe answer is "could not tell", not
 # "unarmed" (PR #33 review round 1, finding 3). gh's refusal is KEPT, because a
 # page that says "refused" without gh's words sends a human to re-run it to read
 # them (the worker's copy used to throw it away with >/dev/null 2>&1).
+# _pv_outside_merge_parent <pr> <dir>: exit 0 and print "<merge> <parent>" for the first
+# merge commit on the PR with a parent that is not already in the PR's base branch.
+# Exit 1 when there is none OR when gh could not tell. why "could not tell" means squash:
+# the harm is rare and history-only, and a gh blip must not stall every arm in the fleet.
+# Read through the API, not the checkout: a local fetch would race FETCH_HEAD with the
+# other runs in the same tree.
+_pv_outside_merge_parent() {
+  local pr="$1" dir="$2" base pairs m p st
+  base="$( cd "$dir" && gh pr view "$pr" --json baseRefName -q .baseRefName 2>/dev/null )" || return 1
+  [ -n "$base" ] || return 1
+  pairs="$( cd "$dir" && gh api "repos/{owner}/{repo}/pulls/$pr/commits" --paginate \
+      --jq '.[] | select((.parents | length) > 1) | .sha as $m | .parents[1:][] | "\($m) \(.sha)"' \
+      2>/dev/null )" || return 1
+  while read -r m p; do
+    [ -n "$p" ] || continue
+    # base...parent: "behind" or "identical" means the parent is already in the base.
+    st="$( cd "$dir" && gh api "repos/{owner}/{repo}/compare/$base...$p" --jq .status 2>/dev/null )" \
+      || return 1
+    case "$st" in
+      identical|behind) ;;
+      ahead|diverged) printf '%s %s\n' "$m" "$p"; return 0 ;;
+      *) return 1 ;;
+    esac
+  done <<< "$pairs"
+  return 1
+}
+
 automerge_arm() {
   local pr="${1:-}" dir="${2:-.}" errlog="${3:-/dev/null}" probe err
-  AUTOMERGE_ARM_STATE="unknown"; AUTOMERGE_ARM_NEW=0; AUTOMERGE_ARM_ERR=""
+  AUTOMERGE_ARM_STATE="unknown"; AUTOMERGE_ARM_NEW=0; AUTOMERGE_ARM_ERR=""; AUTOMERGE_ARM_HELD=""
+  AUTOMERGE_ARM_METHOD="squash"; AUTOMERGE_ARM_DRAFT=""
   # `gh pr merge --auto --squash ''` acts on whatever branch the cwd is on.
   [ -n "$pr" ] || { AUTOMERGE_ARM_STATE=""; return 0; }
   # Every gh call below runs after `cd "$dir"`. A missing dir failed them all on
@@ -510,14 +566,108 @@ automerge_arm() {
     AUTOMERGE_ARM_ERR="arm dir '$dir' does not exist, so gh never ran"
     return 0
   fi
+  # THE SPEC GATE COMES FIRST (ASK-4947). chief #395 merged while its dsse spec
+  # read in-progress, and /issue-start refused every dependent issue until a
+  # closeout PR landed. Arming IS the merge, so a refused spec (exit 2) also takes
+  # an arm someone else set back off: an armed PR is a merged PR, a few minutes
+  # late. pr-owner.py re-asks every hour, so a PR held here arms once its spec
+  # closes; AUTOMERGE_ARM_HELD=1 tells callers this is a hold, not a gh refusal.
+  #
+  # EXIT 3 IS NOT A REFUSAL (PR #816 review, finding 1 -- major). It means a gh
+  # read failed: a 502, a rate limit, a timeout. Disarming on it took a correct
+  # arm off a PR whose spec was closed and paged it "unarmed". So on 3 nothing is
+  # written to GitHub: no arm, no disarm. The arm state is read once and reported
+  # as it stands, the same as before this gate existed.
+  local sg sgrc
+  sg="$( python3 "$_PV_LIB_DIR/spec-merge-gate.py" "$pr" --dir "$dir" 2>&1 )" && sgrc=0 || sgrc=$?
+  # 2 IS A REFUSAL ONLY WITH THE GATE'S OWN LINE (PR #816 review round 2).
+  # python3 also exits 2 for a script it cannot open or a usage error, and that
+  # read as a quiet hold: disarmed, logged, nobody paged. Anything else non-zero
+  # is "could not tell" below.
+  if [ "$sgrc" = "2" ] && [ "${sg#spec-merge-gate: REFUSED}" != "$sg" ]; then
+    AUTOMERGE_ARM_HELD=1
+    AUTOMERGE_ARM_ERR="$(printf '%s' "${sg:-spec-merge-gate.py refused and printed no reason}" | tr '\n' ' ' | cut -c1-400)"
+    automerge_disarm "$pr" "$dir" "$errlog"
+    if [ "$AUTOMERGE_DISARM_STATE" = "disarmed" ]; then
+      AUTOMERGE_ARM_STATE="unarmed"
+    else
+      AUTOMERGE_ARM_ERR="$AUTOMERGE_ARM_ERR; and the arm could not be confirmed off (${AUTOMERGE_DISARM_ERR:-gh printed no reason})"
+    fi
+    return 0
+  fi
+  if [ "$sgrc" != "0" ]; then
+    AUTOMERGE_ARM_ERR="$(printf '%s' "${sg:-spec-merge-gate.py exited $sgrc and printed no reason}" | tr '\n' ' ' | cut -c1-400)"
+    if probe="$( cd "$dir" && gh pr view "$pr" --json autoMergeRequest \
+                   -q '.autoMergeRequest != null' 2>>"$errlog" )" && [ "$probe" = "true" ]; then
+      AUTOMERGE_ARM_STATE="armed"; AUTOMERGE_ARM_ERR=""
+    fi
+    return 0
+  fi
   if ! probe="$( cd "$dir" && gh pr view "$pr" --json autoMergeRequest \
                    -q '.autoMergeRequest != null' 2>>"$errlog" )"; then
     probe="unknown"
   fi
-  if [ "$probe" = "true" ]; then
-    AUTOMERGE_ARM_STATE="armed"; return 0
+  # A MERGE PARENT OUTSIDE THE BASE IS KEPT (ASK-1846). PR #372 (the ASK-537 ours-merge)
+  # was squash-armed: the squash dropped the second parent and the branch's 27 commits read
+  # unmerged again. Such a PR arms --merge; every other PR arms --squash as before.
+  local method="--squash"
+  if _pv_outside_merge_parent "$pr" "$dir" >/dev/null; then
+    method="--merge"; AUTOMERGE_ARM_METHOD="merge"
   fi
-  if err="$( cd "$dir" && gh pr merge --auto --squash "$pr" 2>&1 >/dev/null )"; then
+  # An arm that is already set stays, unless it would squash away a merge parent pushed
+  # after it was set (PR #1123 round 1): that arm is taken off and set again as --merge.
+  # gh's autoMergeRequest carries the method, so a --merge arm is left alone.
+  if [ "$probe" = "true" ]; then
+    local mm=""
+    [ "$method" = "--merge" ] && { mm="$( cd "$dir" && gh pr view "$pr" --json autoMergeRequest \
+         -q '.autoMergeRequest.mergeMethod // ""' 2>>"$errlog" )" || mm=""; }
+    # Only a READ method other than MERGE is taken off. An unreadable one is "could not
+    # tell" and the arm stays (PR #1123 round 2; the PR #816 lesson: a failed read must not
+    # take a correct arm off).
+    if [ "$method" = "--merge" ] && [ -n "$mm" ] && [ "$mm" != "MERGE" ]; then
+      automerge_disarm "$pr" "$dir" "$errlog"
+      if [ "$AUTOMERGE_DISARM_STATE" != "disarmed" ]; then
+        # Not "armed": that state reads as fine and no caller prints the error beside it.
+        AUTOMERGE_ARM_STATE="unknown"; AUTOMERGE_ARM_METHOD="squash"
+        AUTOMERGE_ARM_ERR="armed as $mm over a merge parent outside the base, and the disarm did not take (${AUTOMERGE_DISARM_ERR:-gh printed no reason})"
+        return 0
+      fi
+    else
+      AUTOMERGE_ARM_STATE="armed"; return 0
+    fi
+  fi
+  # A DRAFT IS HELD, AND THAT IS NOT A gh REFUSAL (ASK-7137). GitHub answers
+  # `gh pr merge --auto` on a draft with
+  #   GraphQL: Pull request Pull request is a draft (enablePullRequestAutoMerge)
+  # and converge paged exactly that as "PR #544 approved but arming auto-merge was
+  # refused by gh" (live, ASK-7135, 2026-12-16), which files a fleet alert and sends
+  # a reader to gh for a state gh reported correctly.
+  #
+  # IT HOLDS, IT DOES NOT MARK THE PR READY. Draft is the author's own "not finished"
+  # signal, and arming IS merging a few minutes later (automerge_disarm's header), so
+  # flipping it ready would land work someone held back. rearm-degraded-approvals.sh
+  # already skips a draft for this reason. pr-owner.py re-asks hourly, so the PR arms
+  # on its own once a person marks it ready -- the same shape as the spec hold above,
+  # which is why this reuses AUTOMERGE_ARM_HELD and adds AUTOMERGE_ARM_DRAFT so the
+  # callers can name the right holder.
+  #
+  # ONLY AN EXPLICIT "true" HOLDS. An unreadable or empty answer is "could not tell"
+  # and falls through to the arm attempt exactly as before -- the same three-state
+  # discipline the probe above keeps, and for the same reason the PR #816 finding
+  # gives: a failed read must never become a hold nobody clears.
+  #
+  # IT RUNS BELOW THE already-armed SHORT-CIRCUIT, so an armed PR never costs this
+  # read and a correct arm can never be reported as held.
+  local draft
+  if ! draft="$( cd "$dir" && gh pr view "$pr" --json isDraft -q .isDraft 2>>"$errlog" )"; then
+    draft=""
+  fi
+  if [ "$(printf '%s' "$draft" | tr -d '[:space:]')" = "true" ]; then
+    AUTOMERGE_ARM_STATE="unarmed"; AUTOMERGE_ARM_HELD=1; AUTOMERGE_ARM_DRAFT=1
+    AUTOMERGE_ARM_ERR="PR #$pr is a draft, and GitHub does not auto-merge a draft, so nothing was sent to gh."
+    return 0
+  fi
+  if err="$( cd "$dir" && gh pr merge --auto "$method" "$pr" 2>&1 >/dev/null )"; then
     AUTOMERGE_ARM_STATE="armed"; AUTOMERGE_ARM_NEW=1; return 0
   fi
   AUTOMERGE_ARM_ERR="$(printf '%s' "$err" | tr '\n' ' ' | sed 's/  */ /g; s/ $//' | cut -c1-300)"
@@ -549,6 +699,9 @@ automerge_arm() {
 # was deciding about a PR GitHub had already been told to land. Not arming at the
 # gate is not enough when something armed it before the gate could see the
 # verdict. The arm has to come back off.
+#
+# SINCE ASK-3832 rework_gate never returns 50, so the worker no longer calls
+# this. It stays for converge.sh, whose gate-50 branch is now unreachable.
 #
 # THE SAFE DIRECTION IS TO WRITE, NOT TO SKIP. gh is only skipped when the probe
 # says EXPLICITLY false: disabling auto-merge on a PR that does not have it is a
@@ -610,7 +763,7 @@ automerge_disarm() {
 # commit" would be a guess in the never-merge direction's favour.
 _sha_norm() { printf '%s' "${1:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]'; }
 
-# rework_gate <verdict> [merge-state] [reviewed-head-sha] [current-head-sha] [degraded]
+# rework_gate <verdict> [merge-state] [reviewed-head-sha] [current-head-sha] [ignored]
 # The deterministic slice of the severity floor: whether another rework round
 # is allowed to start. Exit codes, not prose:
 #   0  = rework      (REQUEST CHANGES or BLOCK -- the review is the spec)
@@ -624,17 +777,10 @@ _sha_norm() { printf '%s' "${1:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower
 #                     separately; see the caller-owned cap note below.)
 #   40 = stale       (approving, but at a sha that is no longer the PR's head --
 #                     re-review at the new sha. NEVER merge, never auto-approve.)
-#   50 = degraded    (approving, at the right sha, but the ONLY review on record
-#                     was written by the Opus fallback during a codex outage. Not
-#                     an independent second opinion, so it does not satisfy the
-#                     review precondition on its own. NEVER merge; re-review once
-#                     codex answers. See the degraded section below.
-#                     DORMANT WHILE THE FLEET IS CLAUDE-PRIMARY: the writer sets
-#                     the flag only on the codex-outage branch, so nothing on the
-#                     scheduled path produces a 50 today. Correct and waiting,
-#                     not passing -- the scope note on degraded_from_record says
-#                     what it takes to arm it and why that is not this gate's
-#                     call.)
+#   There is no 50 any more. It was "degraded" (ASK-2036) and ASK-3832 removed
+#   it: a degraded (Opus fallback) approval is an approval. The 5th argument is
+#   accepted and IGNORED, because converge.sh still passes the flag. See the
+#   degraded section below.
 #
 # WHY MERGEABILITY IS PART OF THE GATE (ASK-212, sp-71b63e62)
 # ----------------------------------------------------------
@@ -695,45 +841,30 @@ _sha_norm() { printf '%s' "${1:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower
 # caller that does not know 40 falls out of its if-chain into the rework path,
 # which is the safe direction: not terminal, never a merge.
 #
-# WHY DEGRADED IS PART OF THE GATE (ASK-2036, sp-e9284708)
-# --------------------------------------------------------
-# During a codex outage pr-review-agent.sh runs the Opus fallback so
-# `kipi/reviewer-approved` -- a REQUIRED context -- does not wedge every PR in
-# the repo. That status posts SUCCESS. The record it writes says
-# `degraded: true` and `reviewed_by: claude-opus-5`, and the human-facing
-# surfaces (the status description, the Linear comment) say DEGRADED out loud.
-# THIS function said nothing, because nothing read the flag: for three weeks the
-# only consumer of `degraded` was a python heredoc inside
-# test-review-degraded-provenance.sh. So a fallback APPROVE reached exit 10
-# exactly like an independent one, the worker ARMED auto-merge on it, and a PR
-# reviewed only by the same model family that wrote the code could land. The
-# whole reason this loop pays for a second engine is that the checker is not
-# Claude; a degraded approval is that property quietly switched off.
+# WHY DEGRADED IS NOT PART OF THE GATE (ASK-3832, RULE-2026-11-06-C)
+# -------------------------------------------------------------------
+# ASK-2036 made it part of the gate: a fallback APPROVE returned 50, and the
+# worker took auto-merge OFF and skipped the issue until "codex answers". It
+# named its own cost -- "during a long codex outage approved PRs accumulate
+# unmerged" -- and then nothing ever re-ran the review on a degraded record.
+# Codex ran out of credits on 2026-09-16, and gate 50 parked 39 degraded
+# approvals through 2026-10-23 while the memory note said the fallback works.
 #
-# 50 IS NOT 20, and the distinction is what a caller says to the operator.
-# 20 means nobody reviewed it and there is no spec. 50 means a review happened,
-# found nothing, and was written by the wrong reader -- the code may well be
-# fine, it has simply never been independently read. Both hold the PR; only one
-# of them is fixed by re-running the review once codex answers.
+# The founder ruled the other way, twice: 2026-09-23 "you dont need codex
+# credits, you can use opus as a fallback", and RULE-2026-11-06-C "A degraded
+# (Opus) approval is an approval: gate 50 is removed." The cost of that ruling,
+# stated: a fallback approval is Claude reviewing Claude's code. That is the
+# same posture as every scheduled review since #319 set both engine defaults to
+# claude (486 of 547 records since 2026-09-16), and picking a different
+# reviewer is the resolver's job (ASK-3831), not a merge gate's.
 #
-# DRIFT OUTRANKS DEGRADED, for the same reason drift outranks the merge state: a
-# moved head means nobody read the code at ALL, so the re-review has to happen
-# first and the record it writes then decides independence. DEGRADED OUTRANKS
-# THE CONFLICT, because rebasing code nobody independently read does not make it
-# read, and a rebase round would spend the conflict budget on the wrong problem.
-#
-# ABSENT IS NOT INDEPENDENT AND IT IS NOT DEGRADED. The 5th argument is empty for
-# every record written before ASK-445, for a corrupt record, and for every caller
-# that has not been taught to pass it -- all three keep today's behaviour exactly.
-# That is deliberate and it is the expensive half to get wrong: reading absent as
-# degraded would stop every open PR on the board at once the day this shipped.
-#
-# 50 IS NOT 10, 30 OR 40. A caller that does not know 50 falls out of its
-# if-chain into the rework path, which is the same safe direction 40 relies on:
-# not terminal, never a merge.
+# THE 5TH ARGUMENT STAYS ACCEPTED AND UNREAD. converge.sh passes it and is not
+# part of ASK-3832; a positional the function ignores costs nothing, while
+# dropping the slot would make that call site look like it still means
+# something. test-degraded-approval-gate.sh case 5 sweeps every input and
+# proves no call returns 50, which is what makes converge's old branch dead.
 rework_gate() {
   local verdict="${1:-}" merge_state="${2:-}" reviewed_sha="${3:-}" current_sha="${4:-}"
-  local degraded="${5:-}"
   case "$verdict" in
     "REQUEST CHANGES"|"BLOCK")            return 0 ;;
     "APPROVE"|"APPROVE WITH NITS")
@@ -748,11 +879,6 @@ rework_gate() {
           return 40
         fi
       fi
-      # THE ONE NEW READ (ASK-2036). One line on purpose: the mutation in
-      # test-degraded-approval-gate.sh deletes exactly this line and requires the
-      # degraded case to fall back to 10, which is only a real kill if removing
-      # it leaves the rest of the function intact.
-      case "$degraded" in 1) return 50 ;; esac
       case "$merge_state" in
         "DIRTY"|"BEHIND")                 return 30 ;;
         *)                                return 10 ;;
@@ -819,6 +945,297 @@ extract_followup_findings() {
   printf '%s\n' "$block" | awk -F'|' "$_NB_MARK_AWK"'
     /^minor[|]/ { print; next }
     /^major[|]/ { if (nb()) print }'
+}
+
+# fix_in_pr_rows <review-file> <pr-files-list> <this-round> <max-rounds>
+# The nonblocking majors that go back as REWORK instead of out to the ledger.
+#
+# WHY (ASK-6627, sp-5547e18c). A nonblocking major was released to a spillover
+# row + Linear ticket even when the file it names is IN THE PR'S OWN DIFF and
+# rounds remained. Measured 2026-12-08: four PRs filed such rows in one day,
+# each a ticket the founder then had to close ("not have more spillovers because
+# then we're wasting our time just creating more tickets"). The fix belongs in
+# the PR that owns the line, while the author still has the context.
+#
+# THE LAST ROUND REROUTES TOO (ASK-6892, founder 2026-12-11: "no new PR for
+# something that can be fixed now"). It used to file on the final round, and that
+# row was the follow-up ticket the rule forbids. Now an in-diff major on the last
+# round blocks; the round cap then ends the loop with an RCA, never a ticket.
+#
+# A row whose location names a file outside the diff, or has no readable path,
+# is NOT rerouted: the author cannot fix code the PR does not touch.
+fix_in_pr_rows() {
+  local f="$1" files="$2" round="$3" max="$4" row loc
+  case "$round" in ''|*[!0-9]*) return 0 ;; esac
+  case "$max" in ''|*[!0-9]*) return 0 ;; esac
+  [ -s "$f" ] && [ -s "$files" ] || return 0
+  while IFS= read -r row; do
+    [ -n "$row" ] || continue
+    case "$row" in major\|*) ;; *) continue ;; esac
+    loc="$(findings_row_parts "$row" | sed -n 3p)"
+    loc="${loc//\`/}"; loc="${loc# }"; loc="${loc%%:*}"; loc="${loc#./}"
+    [ -n "$loc" ] || continue
+    if grep -Fxq -- "$loc" "$files"; then printf '%s\n' "$row"; fi
+  done <<EOF
+$(extract_followup_findings "$f")
+EOF
+}
+
+# fix_in_pr_apply <review-file> <pr-files-list> <this-round> <max-rounds> <verdict>
+# Prints the verdict to use. On a reroute it ALSO rewrites the review file, so every reader
+# of it (the PR comment, the Linear findings block, the rework agent's spec) sees the same
+# thing the gate does (PR #1041 review, major 1): each rerouted row loses its trailing
+# `nonblocking` mark and the review gains a line saying why. Without that the rework agent
+# was told by the review prose that the finding does not block, while the gate said it does.
+# The verdict is only ever moved from APPROVE WITH NITS to REQUEST CHANGES, never the other way.
+fix_in_pr_apply() {
+  local f="$1" files="$2" round="$3" max="$4" verdict="$5" rows tmp
+  if [ "$verdict" != "APPROVE WITH NITS" ]; then printf '%s\n' "$verdict"; return 0; fi
+  rows="$(fix_in_pr_rows "$f" "$files" "$round" "$max")"
+  if [ -z "$rows" ]; then printf '%s\n' "$verdict"; return 0; fi
+  # A failed rewrite falls back to the OLD behaviour (the row files), so it says so (PR #1041 round 2).
+  tmp="$(mktemp "${f}.fip.XXXXXX")" || { echo "  WARN: fix-in-PR could not write beside $f; the reroute is skipped and the row will file" >&2; printf '%s\n' "$verdict"; return 0; }
+  printf '%s\n' "$rows" | awk -F'\n' '
+    NR == FNR { want[$0] = 1; next }
+    ($0 in want) { sub(/[|][^|]*$/, "") }   # a wanted row ends in the mark by construction (extract_followup_findings)
+    { print }' - "$f" > "$tmp" && mv "$tmp" "$f" || { rm -f "$tmp"; echo "  WARN: fix-in-PR could not rewrite $f; the reroute is skipped and the row will file" >&2; printf '%s\n' "$verdict"; return 0; }
+  {
+    printf '\nFIX-IN-PR (ASK-6627): %s finding(s) above name a file this PR changes (round %s of %s),\n' \
+      "$(printf '%s\n' "$rows" | grep -c .)" "$round" "$max"
+    printf 'so they are BLOCKING for this round: fix them in this PR. The verdict is REQUEST CHANGES and nothing is filed.\n'
+  } >> "$f"
+  printf '%s\n' "$rows" | sed 's/^/    rework: /' >&2
+  printf 'REQUEST CHANGES\n'
+}
+
+# later_round_drop_rows <review-file> <delta-diff-or-empty> [<earlier-review-file>...]
+# The later-round rows the CODE drops, one per line as `row<TAB>reason`. Empty on round 1.
+#
+# WHY IN CODE (ASK-6756). The ASK-6627 replay (rca-ask6627-prs-never-converge-2026-12-09.md,
+# addendum 2026-12-10) failed its 3-pass cap: each prompt edit that restored a missed major
+# widened the scope again, and 43 of 197 later-round findings (22%) sat on lines outside the
+# delta although the delta prompt said not to. Scope and closure have a fixed answer, so the
+# parser applies them and the prompt keeps only the judgment.
+#
+# Two rules, applied to the current FINDINGS block (findings_block, the one reader):
+#   1. CLOSED. An earlier round's row that the LAST earlier round did not raise again was
+#      closed by that round's reviewer: it is told to mark each earlier finding FIXED or
+#      STILL LIVE and to treat an answered citation as settled, and a STILL LIVE finding is
+#      re-raised in its block. A current row that matches a closed row reopens it: dropped.
+#      Hole, said here so nobody leans on it: an author's written rejection is not read; it
+#      counts only once a reviewer stopped raising the finding.
+#   2. NO DELTA LINE (delta rounds only, i.e. a diff is given). A row none of whose
+#      file:line locations falls inside a hunk of the delta diff is dropped, UNLESS it matches
+#      a row of the last earlier round: that is the STILL LIVE re-raise the delta prompt asks
+#      for, and its line is in code the delta did not touch by definition.
+# A match is the same file and the claims' word sets overlapping by at least half (Jaccard,
+# words of 3+ letters, a few fillers removed). Measured on PR #1067: one nit reworded across
+# 4 rounds scored 0.83; two different minors on the same file scored under 0.3.
+later_round_drop_rows() {
+  local f="$1" diff="${2:-}"; shift 2 2>/dev/null || shift $#
+  [ -s "$f" ] || return 0
+  [ "$#" -gt 0 ] || return 0
+  local cur prior="" p
+  cur="$(findings_block "$f")"
+  [ -n "$cur" ] || return 0
+  for p in "$@"; do
+    [ "$p" = "$f" ] && continue
+    prior="$prior$(findings_block "$p")"$'\n\x1e\n'
+  done
+  # ONE IMPLEMENTATION (ASK-6627). The scope and closure logic is plugins/prd-os/scripts/
+  # review_discipline.py, the same code /prd-review and /issue-review call, so the three
+  # reviewers cannot drift. It was a heredoc here. A missing module drops NOTHING and says
+  # so: the rows stay and gate as before, never a silent approval.
+  local mod="$_PV_LIB_DIR/../../../plugins/prd-os/scripts/review_discipline.py"
+  if [ ! -f "$mod" ]; then
+    echo "  WARN: later-round scope: $mod is missing, so no row is dropped" >&2
+    return 0
+  fi
+  KIPI_LRD_CUR="$cur" KIPI_LRD_PRIOR="$prior" python3 -I "$mod" "$diff"
+}
+
+# later_round_drop_apply <review-file> <delta-diff-or-empty> [<earlier-review-file>...]
+# Removes the rows later_round_drop_rows names from the review and appends a section that
+# names each one and why, so the drop is printed IN the review a human reads (ASK-6756).
+# Prints the number dropped (0 when nothing is). A failed rewrite drops nothing and says so:
+# the rows stay and gate as before, which is the old behaviour, never a silent approval.
+later_round_drop_apply() {
+  local f="$1" drops tmp n
+  drops="$(later_round_drop_rows "$@")"
+  if [ -z "$drops" ]; then printf '0\n'; return 0; fi
+  tmp="$(mktemp "${f}.lrd.XXXXXX")" || { echo "  WARN: later-round scope could not write beside $f; nothing dropped" >&2; printf '0\n'; return 0; }
+  printf '%s\n' "$drops" | awk -F'\t' '
+    NR == FNR { drop[$1] = 1; next }
+    ($0 in drop) { next }
+    { print }' - "$f" > "$tmp" && cat "$tmp" > "$f" && rm -f "$tmp" || { rm -f "$tmp"; echo "  WARN: later-round scope could not rewrite $f; nothing dropped" >&2; printf '0\n'; return 0; }
+  n="$(printf '%s\n' "$drops" | grep -c .)"
+  {
+    printf '\nDROPPED BY THE PARSER (ASK-6756): %s finding(s) removed before the verdict.\n' "$n"
+    printf 'A later round reviews only the delta and never reopens a finding an earlier round closed.\n'
+    printf '%s\n' "$drops" | awk -F'\t' '{ print "    dropped (" $2 "): " $1 }'
+  } >> "$f"
+  printf '%s\n' "$drops" | awk -F'\t' '{ print "    scope drop (" $2 "): " $1 }' >&2
+  printf '%s\n' "$n"
+}
+
+# approval_carry_paths <repo> <base-ref> <approved-sha> <head-sha>
+# Prints `carry` when the PR's own diff at <head-sha> is byte-identical to its diff at
+# <approved-sha>, else `no: <reason>`. Pure git, no network.
+#
+# WHY THIS SHAPE (ASK-6902). ASK-6785 carried an approval over any push that only edited
+# files the approved PR already had. Covered files are not reviewed lines: on #1101, #1102
+# and #1103 (2026-12-11) a post-APPROVE fix commit got kipi/reviewer-approved=success with
+# no model call, against iteration-speed rule 11 (every later round reads the delta). So the
+# only push that carries now is one that leaves the PR's own change untouched: an
+# update-branch merge of the base, or an empty commit. Anything that edits, adds or removes
+# a line of the PR falls through to the delta review (--base <last reviewed sha>), and at
+# the cap to cap-ladder.py.
+#
+# "The PR's own diff" = git diff --full-index of merge-base(<base-ref>, sha) to sha. Full
+# index lines mean a merge of main that touched a PR file (new pre-image blob) also refuses,
+# so main's edits never ride into a PR file unread. A stale <base-ref> after an update-branch
+# merge leaves main's commits inside the head's diff, so it refuses too: the safe side.
+# Refused, each with its reason:
+#   - <approved-sha> is not an ancestor of <head-sha> (rebase, force-push)
+#   - a merge base is unknown, or a diff cannot be read
+#   - the approved head's PR diff is empty (nothing was approved to carry)
+#   - the PR's own diff changed between the two heads
+# ONE CHANGE OF THE PR'S DIFF CARRIES (ASK-4947): the commit in which `issue_runner.py close`
+# closes the work order. The close needs the approval, so it always lands after it, and it cost
+# PR 1503 and PR 1573 a round with nothing to read. order-close-delta.py proves from the diff that
+# the push holds that and no other line; without the script, or on any other answer, no carry.
+approval_carry_paths() {
+  local repo="$1" base="$2" approved="$3" head="$4" mb_a mb_h d_a d_h close
+  [ -n "$repo" ] && [ -n "$base" ] && [ -n "$approved" ] && [ -n "$head" ] || { echo "no: missing input"; return 0; }
+  # A missing object is said as missing, not as a rebase (PR #1082 review, minor).
+  git -C "$repo" cat-file -e "${head}^{commit}" 2>/dev/null || { echo "no: ${head:0:12} is not in $repo"; return 0; }
+  git -C "$repo" cat-file -e "${approved}^{commit}" 2>/dev/null || { echo "no: ${approved:0:12} is not in $repo"; return 0; }
+  git -C "$repo" merge-base --is-ancestor "$approved" "$head" 2>/dev/null || { echo "no: ${approved:0:12} is not an ancestor of ${head:0:12}"; return 0; }
+  mb_a="$(git -C "$repo" merge-base "$base" "$approved" 2>/dev/null)" || mb_a=""
+  mb_h="$(git -C "$repo" merge-base "$base" "$head" 2>/dev/null)" || mb_h=""
+  [ -n "$mb_a" ] && [ -n "$mb_h" ] || { echo "no: a merge base with $base is unknown"; return 0; }
+  d_a="$(git -C "$repo" diff --full-index --binary --no-renames "$mb_a" "$approved" 2>/dev/null)" || { echo "no: cannot read the approved PR diff"; return 0; }
+  d_h="$(git -C "$repo" diff --full-index --binary --no-renames "$mb_h" "$head" 2>/dev/null)" || { echo "no: cannot read the PR diff at ${head:0:12}"; return 0; }
+  [ -n "$d_a" ] || { echo "no: the approved head has an empty PR diff"; return 0; }
+  if [ "$d_a" != "$d_h" ]; then
+    close="$(python3 "$_PV_LIB_DIR/order-close-delta.py" "$repo" "$approved" "$head" 2>/dev/null)" || close=""
+    case "$close" in
+      "order-close "*) ;;
+      *) echo "no: the push changes the PR's own diff, so a delta review reads it (${close:-order-close-delta.py gave no answer})"; return 0 ;;
+    esac
+  fi
+  echo "carry"
+}
+
+# approval_confirm_paths <repo> <base-ref> <approved-sha> <head-sha>
+# Prints `confirm` or `no: <reason>`. Decides whether a PR AT THE ROUND CAP whose last
+# usable verdict approved an earlier head gets ONE delta-only review of approved..head
+# instead of the cap-ladder hand-off (ASK-7788).
+#
+# WHY THIS SHAPE. ASK-6902 stopped carrying an approval over a fix commit because no model
+# read it, and rule 11 says every later round reads the delta. But at the cap that left a
+# real post-approval fix with no end state: no round left to read it, so cap-ladder closed a
+# PR that was already approved. This does not carry anything. It grants one more READ, of
+# the delta only, and only for a push that stays inside what the approved review saw:
+#   - <approved-sha> is an ancestor of <head-sha>, and the merge base with <base-ref> did not
+#     move (a base merge in the range makes the delta another PR's code: the cap stands)
+#   - the delta is non-empty and only MODIFIES files the approved PR diff already had: no
+#     add, delete, rename or copy
+#   - no delta path is under .claude/, .github/ (workflows), a hooks/ dir, or names a
+#     destructive-op script: those always go the full way, never a cap extension
+approval_confirm_paths() {
+  local repo="$1" base="$2" approved="$3" head="$4" mb_a mb_h ns pr_files st p
+  [ -n "$repo" ] && [ -n "$base" ] && [ -n "$approved" ] && [ -n "$head" ] || { echo "no: missing input"; return 0; }
+  git -C "$repo" cat-file -e "${head}^{commit}" 2>/dev/null || { echo "no: ${head:0:12} is not in $repo"; return 0; }
+  git -C "$repo" cat-file -e "${approved}^{commit}" 2>/dev/null || { echo "no: ${approved:0:12} is not in $repo"; return 0; }
+  git -C "$repo" merge-base --is-ancestor "$approved" "$head" 2>/dev/null || { echo "no: ${approved:0:12} is not an ancestor of ${head:0:12}"; return 0; }
+  mb_a="$(git -C "$repo" merge-base "$base" "$approved" 2>/dev/null)" || mb_a=""
+  mb_h="$(git -C "$repo" merge-base "$base" "$head" 2>/dev/null)" || mb_h=""
+  [ -n "$mb_a" ] && [ -n "$mb_h" ] || { echo "no: a merge base with $base is unknown"; return 0; }
+  [ "$mb_a" = "$mb_h" ] || { echo "no: the range crosses a merge of the base branch"; return 0; }
+  pr_files="$(git -C "$repo" diff --name-only --no-renames "$mb_a" "$approved" 2>/dev/null)" || { echo "no: cannot read the approved PR files"; return 0; }
+  ns="$(git -C "$repo" diff --name-status --no-renames "$approved" "$head" 2>/dev/null)" || { echo "no: cannot read the delta"; return 0; }
+  [ -n "$ns" ] || { echo "no: the delta is empty"; return 0; }
+  while IFS=$'\t' read -r st p; do
+    [ "$st" = "M" ] || { echo "no: the delta does not only modify files ($st $p)"; return 0; }
+    grep -qxF -- "$p" <<<"$pr_files" || { echo "no: $p is outside the approved PR files"; return 0; }
+    case "/$p" in
+      */.claude/*|/.github/*|*/hooks/*|*destructive*) echo "no: $p is a protected path, which always re-reviews in full"; return 0 ;;
+    esac
+  done <<<"$ns"
+  echo "confirm"
+}
+
+# approval_carry_live <status-repo> <context> <approved-sha> <head-sha>
+# The GitHub half of the carry (ASK-6785): prints `carry` or `no: <reason>`. Any read that
+# fails is a `no`: an unknown state never carries an approval.
+#   - <context> on <approved-sha> is `success` LIVE on GitHub, not only in the local record
+#   - <head-sha> has no REVIEWER verdict in <context> yet: a head a reviewer already judged
+#     is never overwritten, in either direction. The floor's red is not a verdict: CI's
+#     reviewer-floor.sh posts it on every new head within seconds of the push, so treating
+#     it as one would refuse every carry (the same exception receipt-carry-approval.sh makes).
+#   - no other status or any check run on <head-sha> is red (failure, error, cancelled, timed
+#     out). Every check counts, not only required ones: stricter is the safe side here.
+APPROVAL_CARRY_FLOOR_DESC="no reviewer verdict at this head (floor: absent is not approved)"
+approval_carry_live() {
+  local repo="$1" ctx="$2" approved="$3" head="$4" a_state h_all h_states h_runs
+  a_state="$(gh api "repos/$repo/commits/$approved/status" --jq ".statuses[] | select(.context==\"$ctx\") | .state" 2>/dev/null)" \
+    || { echo "no: cannot read the status of ${approved:0:12}"; return 0; }
+  [ "$(printf '%s\n' "$a_state" | head -1)" = "success" ] || { echo "no: $ctx on ${approved:0:12} is '${a_state:-absent}', not success"; return 0; }
+  # EVERY status ever posted in the context, not the combined newest-per-context view
+  # (PR #1082 review, major 2): a reviewer verdict that a racing floor post buried is still
+  # a verdict, and the combined view would hide it under the floor's red.
+  h_all="$(gh api "repos/$repo/commits/$head/statuses?per_page=100" --jq ".[] | select(.context==\"$ctx\") | \"d:\" + (.description // \"\")" 2>/dev/null)" \
+    || { echo "no: cannot read the status history of ${head:0:12}"; return 0; }
+  # One `d:<description>` line per status, so an EMPTY description is still a status and still
+  # a verdict, as in reviewer-floor.sh and receipt-carry-approval.sh (PR #1082 round 2, minor).
+  if printf '%s\n' "$h_all" | awk -v fd="d:$APPROVAL_CARRY_FLOOR_DESC" '/^d:/ && $0 != fd { f = 1 } END { exit !f }'; then
+    echo "no: ${head:0:12} already has a $ctx verdict"; return 0
+  fi
+  h_states="$(gh api "repos/$repo/commits/$head/status" --jq '.statuses[] | .context + "\t" + .state' 2>/dev/null)" \
+    || { echo "no: cannot read the statuses of ${head:0:12}"; return 0; }
+  if printf '%s\n' "$h_states" | awk -F'\t' -v c="$ctx" '$1 != c && ($2 == "failure" || $2 == "error") { f = 1 } END { exit !f }'; then
+    echo "no: a status on ${head:0:12} is red"; return 0
+  fi
+  h_runs="$(gh api "repos/$repo/commits/$head/check-runs" --jq '.check_runs[] | .name + "\t" + (.conclusion // "")' 2>/dev/null)" \
+    || { echo "no: cannot read the check runs of ${head:0:12}"; return 0; }
+  if printf '%s\n' "$h_runs" | awk -F'\t' '$2 ~ /^(failure|cancelled|timed_out|action_required|startup_failure)$/ { f = 1 } END { exit !f }'; then
+    echo "no: a check run on ${head:0:12} is red"; return 0
+  fi
+  echo "carry"
+}
+
+# verdict_after_drops <stated> <derived-after> <dropped-count> <derived-before>
+# With no drop this is resolve_verdict, the harsher of the two (ASK-312). After a drop the
+# stated verdict may rest on rows the parser removed; taking the harsher would hand those rows
+# their veto back and the drop would change nothing (ASK-6756). So the stated verdict yields
+# to the block ONLY when the pre-drop rows explain it: stated no harsher than <derived-before>.
+# A stated verdict harsher than its own rows had a reason outside them, and it still wins
+# (PR #1079 review: an out-of-delta nit drop turned a stated REQUEST CHANGES into an approval).
+verdict_after_drops() {
+  local stated="${1:-}" derived="${2:-}" dropped="${3:-0}" before="${4:-}"
+  case "$dropped" in ''|*[!0-9]*) dropped=0 ;; esac
+  if [ "$dropped" -gt 0 ] && [ -n "$derived" ] && [ -n "$before" ] \
+     && [ "$(resolve_verdict "$stated" "$before")" = "$before" ]; then
+    printf '%s\n' "$derived"; return 0
+  fi
+  resolve_verdict "$stated" "$derived"
+}
+
+# reviewed_sha_args <skeleton-root> <head-sha>
+# The `spillover add` arguments that record the head a review read (ASK-6627, sp-81a728c5).
+# Printed one per line. Empty when there is no sha or when the runner that will take the call
+# does not know the flag yet ($SKEL is updated apart from this script, and an unknown flag would
+# fail the capture); that omission is SAID on stderr, so a row without a sha is never mistaken
+# for a full capture (PR #1051 review, minor 1).
+reviewed_sha_args() {
+  local skel="$1" sha="$2"
+  [ -n "$sha" ] || { echo "  NOTE: no head sha for this review; the spillover row carries none" >&2; return 0; }
+  if grep -q -- '--reviewed-sha' "$skel/plugins/prd-os/scripts/prd_runner.py" 2>/dev/null; then
+    printf '%s\n%s\n' "--reviewed-sha" "$sha"
+  else
+    echo "  NOTE: $skel/plugins/prd-os/scripts/prd_runner.py has no --reviewed-sha yet; the spillover row carries none" >&2
+  fi
 }
 
 # findings_row_parts <row>
@@ -1160,16 +1577,13 @@ except Exception: pass' "$f" 2>/dev/null || true
 # record carries `degraded: false` -- and under the old wording that sentence
 # certified Claude reviewing Claude as the independent second opinion.
 #
-# The consequence for gate 50, stated rather than left to be discovered: it is
-# CORRECT AND DORMANT while the fleet is claude-primary. It fires on the codex
-# outage path, which is reachable today only via an `--engine codex` run.
-# Arming it on the scheduled path is `KIPI_REVIEW_ENGINE=codex
-# KIPI_REVIEW_PRIMARY_ENGINE=codex` (both together, or the two defaults flipped
-# back) -- the founder's 2026-09-06 call, not this reader's to make. The other
-# route, marking a claude-primary review non-independent in the writer, is what
-# ASK-2036's DoR excludes in its own words: "Not changing what the writer
-# records." Tracked separately; case 9 of test-degraded-approval-gate.sh pins
-# this contract so the overclaim cannot come back quietly.
+# WHO READS IT NOW (ASK-3832). Not rework_gate: a degraded approval is an
+# approval (RULE-2026-11-06-C). converge.sh still passes it to the gate, where
+# it is ignored, and linear-worker.sh reads it to say in its run log that an
+# approval it is arming came from the fallback. Both engine defaults have read
+# `claude` since #319, so `1` appears only on an `--engine codex` run that hit
+# an outage. case 9 of test-degraded-approval-gate.sh pins this contract so the
+# overclaim on `0` cannot come back quietly.
 #
 # WHY IT EXISTS (ASK-2036, sp-e9284708). `degraded` shipped in ASK-445 and for
 # three weeks NOTHING in production read it. The only consumer was a python

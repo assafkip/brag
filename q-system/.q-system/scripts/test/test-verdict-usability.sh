@@ -24,6 +24,16 @@
 # against the code it was written for. A case added after its fix has never been
 # proven to catch anything.
 set -uo pipefail
+# This suite stubs `claude` as the runner, so it asks for the Claude seat out loud;
+# without it the build and review route (RULE-2026-12-19-ROUTE, ASK-7393) would send
+# the run to fleet-run.sh and Bedrock. model_route.py reads this.
+export KIPI_ROUTE_SEAT=claude
+# NOT A BILLING TEST (ASK-4311). This suite stubs `claude` on PATH and tests its
+# own subject, so its runs take the plan path: KIPI_FLEET_API_KEYS=0 makes the
+# worker, the reviewer and the dispatcher call `env -u ANTHROPIC_API_KEY claude`
+# exactly as before the fleet door. The door has its own suites
+# (test_fleet_api_credit.py, test-dispatch-api-key-gate.sh, test-worker-usage-brake.sh).
+export KIPI_FLEET_API_KEYS=0
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 SCRIPT_REL="q-system/.q-system/scripts/pr-review-agent.sh"
@@ -79,6 +89,7 @@ cp "$LIB" "$REPO_FIXTURE/q-system/.q-system/scripts/pr-verdict-lib.sh"
 cp "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/repo-slug-lib.sh" "$REPO_FIXTURE/q-system/.q-system/scripts/repo-slug-lib.sh"
 cp "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/env-failure-lib.sh" "$REPO_FIXTURE/q-system/.q-system/scripts/env-failure-lib.sh"
 cp "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/reviewer-token-lib.sh" "$REPO_FIXTURE/q-system/.q-system/scripts/reviewer-token-lib.sh"
+cp "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/review-lean-lib.sh" "$REPO_FIXTURE/q-system/.q-system/scripts/review-lean-lib.sh"
 AGENT="$REPO_FIXTURE/q-system/.q-system/scripts/pr-review-agent.sh"
 
 # --- stubs: the engine and gh are the seams, and both are stubbed ------------
@@ -90,6 +101,8 @@ cat > "$BIN/gh" <<'EOS'
 #!/usr/bin/env bash
 # Only ever asked for the head sha here; --post is never passed by this test, so
 # no status is ever posted and nothing reaches GitHub.
+# ASK-6916: the --issue guard reads the head branch; it names the issue.
+case "$*" in *headRefName,body*) printf 'sana/ask-test\n\n'; exit 0 ;; esac
 echo "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
 EOS
 cat > "$BIN/codex" <<'EOS'

@@ -45,6 +45,27 @@ Known limit, stated so nobody reads more into a green: ownership is by NAME, one
 hop. A test that reaches a staged module only through another module is not
 selected. --changed at pre-push, and the full suite nightly, are what catch that.
 
+DECLARED READERS, the one declared second hop (ASK-6876, 2026-12-11). A suite may
+list `<suite>/.verify-readers`, one line per data path: `<glob> <module> [...]`,
+paths relative to the suite, `#` comments. A changed path matching the glob also
+selects every test that IMPORTS one of those modules (the staged door's import
+test, at both doors). Why declared and not automatic: on consulting,
+voice/exemplars.jsonl is named by 33 modules, and following all of them selected
+345 test files instead of 64, which is the slow commit door this file exists to
+stop. Why at all: PR #857 changed exemplars.jsonl, its selection of 150 files
+missed test_email_voice_loop.py (it reaches the corpus through
+email_voice_loop.email_rows() and pins the eligible-email count), and the break
+would have shown first in the nightly full run. A listed module that does not
+exist selects the full suite: a stale map costs time, never coverage. fnmatch
+globs, so `*` also crosses `/`.
+
+A path a reader glob matches is OWNED by those readers (ASK-7947). It does not
+fall to the generic fallback merely because no test names its basename: the
+generated weekly note `memory/weekly/2026-W52.md` is named by no test, and the
+fallback's test_route_boundary.py runs the voice engine. The declaration says
+which tests read that folder. A path no reader glob matches still falls back,
+and a matched path whose reader tests select nothing falls back too.
+
 Protocol (read by verify.sh):
   stdin   the staged paths, repo-relative, one per line (deletions included:
           a deleted module still selects the tests that name it)
@@ -58,6 +79,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import fnmatch
 import os
 import re
 import subprocess
@@ -65,6 +87,7 @@ import sys
 
 CONFIG_NAMES = {"conftest.py", "pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini"}
 FALLBACK_FILE = ".verify-fallback"
+READERS_FILE = ".verify-readers"
 
 
 def is_test_file(path: str) -> bool:
@@ -176,6 +199,29 @@ def read_fallback(target: str, suite: str, tests: list[str]) -> list[str] | None
     return present or None
 
 
+def read_readers(target: str, suite: str) -> list[tuple[str, list[str]]]:
+    """The suite's declared data readers: [(glob, [module, ...])]. Empty if none."""
+    path = os.path.join(target, suite, READERS_FILE)
+    if not os.path.isfile(path):
+        return []
+    out = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            fields = line.split("#", 1)[0].split()
+            if len(fields) >= 2:
+                out.append((fields[0], fields[1:]))
+    return out
+
+
+def declared_readers_for(rel: str, readers: list[tuple[str, list[str]]]) -> list[str]:
+    """Every reader module declared for a changed path, in file order, no repeats."""
+    mods: list[str] = []
+    for glob, listed in readers:
+        if fnmatch.fnmatch(rel, glob):
+            mods += [m for m in listed if m not in mods]
+    return mods
+
+
 def select(target: str, suite: str, staged: list[str], door: str = "changed") -> tuple[str, list[str], list[str]]:
     prefix = suite.rstrip("/") + "/"
     in_suite = [p[len(prefix):] for p in staged if p.startswith(prefix)]
@@ -186,6 +232,14 @@ def select(target: str, suite: str, staged: list[str], door: str = "changed") ->
     for rel in in_suite:
         if os.path.basename(rel) in CONFIG_NAMES:
             return "full", [], [f"{rel}: pytest config changes every test -> full suite"]
+    # A config ABOVE the suite is inherited by it: kipi-system's repo-root
+    # pytest.ini governs plugins/prd-os. Checked only on in_suite before, so a
+    # root config plus one module ran that module's owners (sp-ae9c1e74, PR #371).
+    for p in staged:
+        parent = os.path.dirname(p)
+        if (os.path.basename(p) in CONFIG_NAMES and not p.startswith(prefix)
+                and (parent == "" or prefix.startswith(parent.rstrip("/") + "/"))):
+            return "full", [], [f"{p}: pytest config above the suite -> full suite"]
 
     tests = tracked_tests(target, suite)
     test_set = set(tests)
@@ -202,6 +256,8 @@ def select(target: str, suite: str, staged: list[str], door: str = "changed") ->
 
     chosen: set[str] = set()
     unowned: list[str] = []
+    readers = read_readers(target, suite)
+    reader_tests: dict[str, list[str]] = {}  # per module, not per path (review minor)
     for rel in in_suite:
         if is_test_file(rel):
             if rel in test_set:
@@ -219,10 +275,24 @@ def select(target: str, suite: str, staged: list[str], door: str = "changed") ->
             owners = [t for t in tests if t != rel and imports_or_names(rel, t, text_of(t), suite)]
         else:
             owners = [t for t in tests if t != rel and pat.search(text_of(t))]
+        # Readers ADD their importers. A path their glob matches is owned by
+        # them even when no test names its basename (ASK-7947); the fallback is
+        # for paths no reader declaration covers.
+        declared = declared_readers_for(rel, readers)
+        for mod in declared:
+            if not os.path.isfile(os.path.join(target, suite, mod)):
+                why.append(f"{rel}: declared reader {mod} is missing -> full suite")
+                return "full", [], why
+            if mod not in reader_tests:
+                reader_tests[mod] = [t for t in tests if imports_or_names(mod, t, text_of(t), suite)]
+            chosen.update(reader_tests[mod])
+            why.append(f"{rel}: declared reader {mod} -> {len(reader_tests[mod])} test file(s)")
         if owners:
             chosen.update(owners)
             how = "imported or named" if narrow else "named"
             why.append(f"{rel}: {how} as '{name}' by {len(owners)} test file(s)")
+        elif any(reader_tests[mod] for mod in declared):
+            why.append(f"{rel}: no test names '{name}'; declared readers own it")
         else:
             unowned.append(rel)
             why.append(f"{rel}: no test names '{name}' -> fallback")
@@ -261,6 +331,14 @@ def _selected() -> set[str] | None:
         with open(listing, encoding="utf-8") as fh:
             _SELECTED = {os.path.realpath(l.strip()) for l in fh if l.strip()}
     return _SELECTED
+
+
+def pytest_configure(config):
+    # The marker verify.sh deselects at the commit and push doors (ASK-7814), registered
+    # here so a suite that uses it needs no conftest line of its own.
+    config.addinivalue_line("markers",
+                            "outside_state(reason): grades something no commit in this repo can "
+                            "change; fleet-health-daily.py runs it once a day")
 
 
 def pytest_ignore_collect(collection_path, config):  # noqa: ARG001 - pytest hook signature

@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- kipi-retired: 2026-12-22 ASK-7778. not loaded since 2026-09-02; its probe cannot start Chromium (ASK-1199, ASK-2229).
+     On 12-22 only the installed copy was renamed, so the fleet kept asking to
+     install it (ASK-7949). install-plist.sh, fleet-health-daily.py and
+     heartbeat.py read this line. To run it again: install-plist.sh com.kipi.browser-session-deadman -->
 <!-- Freshness deadman for com.kipi.browser-session-health.
      See browser_session_deadman.py.
 
@@ -27,6 +31,9 @@
     <key>USER</key><string>__USER__</string>
     <key>LOGNAME</key><string>__USER__</string>
     <key>PATH</key><string>__HOME__/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <!-- Bills the plan, not the API keys: RULE-2026-12-15 (ASK-7120). -->
+    <key>KIPI_FLEET_API_KEYS</key>
+    <string>0</string>
   </dict>
   <key>ProgramArguments</key>
   <array>

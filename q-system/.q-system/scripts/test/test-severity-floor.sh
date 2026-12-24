@@ -28,6 +28,21 @@
 # Isolation: everything runs in a mktemp dir; never touches the live
 # ~/.config/kipi/pr-reviews or the spillover ledger.
 set -uo pipefail
+# This suite stubs `claude` as the runner, so it asks for the Claude seat out loud;
+# without it the build and review route (RULE-2026-12-19-ROUTE, ASK-7393) would send
+# the run to fleet-run.sh and Bedrock. model_route.py reads this.
+export KIPI_ROUTE_SEAT=claude
+# NOT A BILLING TEST (ASK-4311). This suite stubs `claude` on PATH and tests its
+# own subject, so its runs take the plan path: KIPI_FLEET_API_KEYS=0 makes the
+# worker, the reviewer and the dispatcher call `env -u ANTHROPIC_API_KEY claude`
+# exactly as before the fleet door. The door has its own suites
+# (test_fleet_api_credit.py, test-dispatch-api-key-gate.sh, test-worker-usage-brake.sh).
+export KIPI_FLEET_API_KEYS=0
+# THE LIGHT LANE IS OFF HERE (ASK-7490). The real reviewer in this suite sizes the REAL
+# checkout's diff. On a size S branch it took the light lane and polled the stubbed gh for
+# CI up to 1800s, so the suite hit its 600s limit twice on PR #1466. Every case here is
+# about a model review; the light lane has its own suite.
+export KIPI_REVIEW_LIGHT=0
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 LIB="$ROOT/q-system/.q-system/scripts/pr-verdict-lib.sh"
 . "$ROOT/q-system/.q-system/scripts/repo-slug-lib.sh"
@@ -44,6 +59,26 @@ ok()   { PASS=$((PASS + 1)); echo "  ok: $1"; }
 . "$LIB"
 
 WORK="$(mktemp -d)"
+# The free disk of this Mac decides nothing here (ASK-7562): the worker reads a floor of 0.
+printf '{"refuse_worktree_below_gb": 0}' > "$WORK/reaper.json"
+export KIPI_WORKTREE_REAPER_CONFIG="$WORK/reaper.json"
+# THE LANE RULE READS NOTHING LIVE HERE (ASK-4095): an empty ticket table and
+# lanes dir, so no run reaches Linear or the real ~/.config/kipi/lanes.
+printf '{}' > "$WORK/lane-tickets.json"; mkdir -p "$WORK/lanes"
+export KIPI_LANE_TICKETS="$WORK/lane-tickets.json" KIPI_LANES_DIR="$WORK/lanes"
+# THE NEW-SETUP GATE GRADES A FIXTURE REGISTRY, NEVER THE LIVE ONE (sp-373ec4cd).
+# The real pr-review-agent.sh runs in this suite, and since ASK-6893 it calls
+# new-setup-gate.sh first. A fixture repo has no resolvable origin, so the
+# reviewer falls back to its own checkout, a kipi-system worktree. The check then
+# read the LIVE ~/projects/kipi-system registry with the fixture HOME, found no
+# installed_plugins.json, and refused at exit 2. The gate skips on CI, so CI
+# stayed green while every local run failed the ASK-5847 check (rc=2, not rc=0).
+# Here the registry names only a fixture skeleton, so no repo under test is a
+# fleet repo, and the check never reads or refreshes the live plugin install.
+# The gate itself is covered by tests/test_new_setup_check.py.
+mkdir -p "$WORK/nsg-skel" "$WORK/nsg-home"
+printf '{"skeleton":{"path":"%s"},"instances":[]}\n' "$WORK/nsg-skel" > "$WORK/nsg-skel/instance-registry.json"
+export KIPI_SKELETON="$WORK/nsg-skel" KIPI_NEW_SETUP_HOME="$WORK/nsg-home"
 trap 'rm -rf "$WORK"' EXIT
 
 # --- fixture: VERBATIM slice, real PR #11 round-2 review (2026-07-26) --------
@@ -121,7 +156,7 @@ ok "rework_gate: blocker reworks, minors-only stops, unreviewed refuses"
 MINORS="$(extract_minor_findings "$WORK/nits.md")"
 [ "$(printf '%s\n' "$MINORS" | grep -c .)" = "2" ] \
   || fail "expected exactly 2 minor lines (nit excluded), got: $MINORS"
-printf '%s\n' "$MINORS" | grep -q 'fsynced' || fail "first minor claim lost in parsing"
+grep -q 'fsynced' <<<"$MINORS" || fail "first minor claim lost in parsing"
 ok "FINDINGS block: 2 minors extracted, nit excluded"
 
 [ -z "$(extract_minor_findings "$WORK/r2.md")" ] \
@@ -383,14 +418,16 @@ ok "reviewer writes through review_md_path and counts with its own slug"
 # Interpretive rules cannot be hook-enforced (the model decides how it grades),
 # so the deterministic slice is: the anchors are present, and the round rule is
 # conditional on round > 1. A prompt that silently loses them is the failure.
-for anchor in 'blocker' 'major' 'minor' 'nit' 'BLAST RADIUS and RECOVERABILITY'; do
-  grep -q -- "$anchor" "$REVIEWER" || fail "severity anchor '$anchor' missing from reviewer prompt"
+# Case-insensitive since the ASK-6627 rollout: the pass 3 prompt says the same anchors
+# in sentence case, because shouted words were the booster style it removed.
+for anchor in 'blocker' 'major' 'minor' 'nit' 'blast radius and recoverability'; do
+  grep -qi -- "$anchor" "$REVIEWER" || fail "severity anchor '$anchor' missing from reviewer prompt"
 done
 ok "severity anchors present (blast-radius definitions for all 4 levels)"
 
 grep -q 'ROUND_RULE' "$REVIEWER"      || fail "reviewer has no round-scoped rule block"
-grep -q 'still LIVE\|STILL LIVE' "$REVIEWER" || fail "re-raise rule (repro-or-drop on repeat findings) missing"
-grep -q 'Do not escalate severity across rounds' "$REVIEWER" \
+grep -qi 'still live' "$REVIEWER" || fail "re-raise rule (repro-or-drop on repeat findings) missing"
+grep -q 'Keep the severity an earlier round gave' "$REVIEWER" \
   || fail "severity-escalation guard missing: a minor could be re-filed as a major next round"
 ROUND_IF="$(grep -n 'if \[ "\$ROUND" -gt 1 \]' "$REVIEWER" | head -1)"
 [ -n "$ROUND_IF" ] || fail "round rule must be gated on ROUND > 1 (round 1 has nothing to re-litigate)"
@@ -470,7 +507,7 @@ trap 'rm -rf "$WORK" "$W2"' EXIT
 unset KIPI_LINEAR_CLAIMS KIPI_SESSION_ID CLAUDE_SESSION_ID 2>/dev/null || true
 G() { git -c user.email=t@t.t -c user.name=t "$@"; }
 
-git init -q --bare "$W2/origin"
+git init -q --bare "$W2/origin" && git -C "$W2/origin" symbolic-ref HEAD refs/heads/main
 git init -q "$W2/skel"
 G -C "$W2/skel" commit -q --allow-empty -m c1
 git -C "$W2/skel" branch -M main
@@ -551,9 +588,15 @@ gh_says() {
   cat > "$STUB/gh" <<EOF
 #!/usr/bin/env bash
 case "\$*" in
+  # The reviewer refuses an --issue its PR does not name (ASK-6916); the branch
+  # read names it. CI caught this as rc=1 on the ASK-5847 check.
+  *"headRefName,body"*)                        printf 'sana/ask-aaa\n\n' ;;
   "pr list"*)                                  echo $1 ;;
   "pr view $1 --json mergeStateStatus"*)       echo $2 ;;
   "pr view $1 --json headRefOid"*)             echo ${3:-} ;;
+  # The reviewer refuses a 0-byte pr.diff on every route since ASK-6292, so the
+  # review these rows count must read a non-empty one.
+  "pr diff"*)                                  printf 'diff --git a/x b/x\n' ;;
 esac
 exit 0
 EOF
@@ -619,16 +662,19 @@ ok "at the cap the worker refuses to dispatch another rebase round"
 # worker declines, so on its own it cannot tell "the cap held" from "the fixture
 # was broken and it skipped as unreviewed" -- the exact vacuous-test defect the
 # round-3 review found in the prior art (finding 2).
-grep -q "conflict round(s) -- a human resolves this one" "$W2/cap1.out" \
+grep -q "conflict round(s) -- cap-ladder.py takes this cap" "$W2/cap1.out" \
   || fail "the cap run skipped for the WRONG REASON. It must stop at the conflict cap,
       not at gate 20 (unreviewed). The worker said: $(grep -i skip "$W2/cap1.out" | head -1)"
 ok "it stopped at the conflict cap, not as unreviewed"
 
-PAGES="$({ grep -c . "$W2/pages.txt" 2>/dev/null || echo 0; } | head -1)"
-[ "$PAGES" = "1" ] \
-  || fail "expected EXACTLY 1 page across 2 runs at the cap, got $PAGES: $(cat "$W2/pages.txt")"
-grep -q "needs a human" "$W2/pages.txt" || fail "the page does not say a human is needed"
-ok "exactly one page across two runs at the cap (no per-cycle noise)"
+# THE CAP HANDS OFF, IT DOES NOT PAGE (ASK-3824). conflict_paged is what
+# cap-ladder.py reads, so it must be set; the page it used to gate went into the
+# alert lane and asked a person to act, so there must be none.
+[ ! -s "$W2/pages.txt" ] \
+  || fail "the conflict cap still paged; cap-ladder.py owns it now: $(cat "$W2/pages.txt")"
+[ "$("$REAL_PY" -c "import json;print(json.load(open('$S_CAP/linear-worker-attempts.json'))['ASK-AAA'].get('conflict_paged',False))")" = "True" ] \
+  || fail "conflict_paged is not set, so cap-ladder.py cannot see this cap"
+ok "at the cap: no page across two runs, and conflict_paged is set for cap-ladder.py"
 
 # --- G. approved + CLEAN must still be left alone ----------------------------
 # The other half: this fix must not turn every approved PR into a rework loop.
@@ -662,7 +708,7 @@ ok "approved + CLEAN is left alone at gate 10, and pages nobody"
 make_repo() {
   local d="$1"
   mkdir -p "$d"
-  git init -q --bare "$d/origin"
+  git init -q --bare "$d/origin" && git -C "$d/origin" symbolic-ref HEAD refs/heads/main
   git init -q "$d/skel"
   G -C "$d/skel" commit -q --allow-empty -m "base commit"
   git -C "$d/skel" branch -M main
@@ -724,10 +770,14 @@ ok "the worktree stands on the PR's branch"
 # Finding 4: a rebased diff DOES get re-reviewed (the diff changed, so the old
 # APPROVE no longer describes it). Pinned so a later "save the review budget"
 # change cannot silently ship an unreviewed force-push.
-LH="$S_HEAD/linear-worker-attempts.json"
-[ "$("$REAL_PY" -c "import json;print(json.load(open('$LH'))['ASK-AAA'].get('rounds',0))")" = "1" ] \
+# Read from the worker's "review PR #N ... (round K)" line, not the ledger's
+# `rounds`: since ASK-5847 a round is recorded only when the reviewer wrote a
+# verdict, and this fixture's reviewer stub writes none.
+grep -q 'review PR #781 for ASK-AAA (round 1)' "$W2/head.out" \
   || fail "the rebased diff was not re-reviewed; a force-push nobody looked at ships under the OLD verdict"
-ok "a rebase round's resulting diff is re-reviewed (round recorded)"
+grep -q 'the reviewer wrote no verdict for PR #781 (rc=0); review round not counted' "$W2/head.out" \
+  || fail "a review that wrote no verdict was counted as a round (ASK-5847)"
+ok "a rebase round's resulting diff is re-reviewed, and a no-verdict review is not counted"
 
 # --- I. a skipped run must not spend the conflict budget ---------------------
 # PR #25 review, finding 2 (major). The bump used to run at the gate, before the
@@ -922,7 +972,7 @@ NOTE="$(rework_gate "APPROVE" "CLEAN" "" "$SHA_B")"; GOT=$?
       Reading absent-as-drift re-reviews every pre-ASK-216 PR on the board at once."
 ok "absent head_sha falls back to today's behaviour (no mass re-review)"
 
-printf '%s' "$NOTE" | grep -qi 'head_sha' \
+grep -qi 'head_sha' <<<"$NOTE" \
   || fail "the gate fell back on an unpinned verdict SILENTLY. The blind spot has to be
       stated on stdout, not grandfathered. It said: '$NOTE'"
 ok "the gate names the unpinned-verdict blind spot on stdout"
@@ -934,7 +984,7 @@ ok "the gate names the unpinned-verdict blind spot on stdout"
 NOTE2="$(rework_gate "APPROVE" "CLEAN" "$SHA_A" "")"; GOT=$?
 [ "$GOT" = "10" ] \
   || fail "an unreadable current head manufactured a re-review round (got $GOT, want 10)"
-printf '%s' "$NOTE2" | grep -qi 'head' \
+grep -qi 'head' <<<"$NOTE2" \
   || fail "a failed head lookup was swallowed silently: '$NOTE2'"
 ok "an unreadable current head does not manufacture a re-review round, and says so"
 
@@ -1090,6 +1140,7 @@ EOF
 printf '%s\n' "\$*" >> "$d/gh-calls.log"
 case "\$1 \$2" in
   "pr view")    printf '$oid\tstatus emission under test\n' ;;
+  "pr diff")    printf 'diff --git a/x b/x\n' ;;   # a 0-byte diff is refused since ASK-6292
   "pr comment") [ "$mode" = "fail-comment" ] && exit 1
                 printf '$COMMENT_URL_FIXTURE\n' ;;
   "api -X")     [ "$mode" = "fail-status" ] && exit 1
@@ -1139,20 +1190,20 @@ CALL="$(status_call "$N1")"
 $(sed 's/^/        /' "$N1/gh-calls.log")"
 ok "an approving review posts a commit status to GitHub"
 
-printf '%s' "$CALL" | grep -q "statuses/$SHA_A" \
+grep -q "statuses/$SHA_A" <<<"$CALL" \
   || fail "the status went to the wrong sha. The stub's headRefOid was $SHA_A; the call was:
       $CALL
       A status on a sha the reviewer never read is worse than none -- it looks authoritative."
 ok "the status is posted on the exact sha the reviewer read (the stub's headRefOid)"
 
-printf '%s' "$CALL" | grep -q "context=$STATUS_CONTEXT" \
+grep -q "context=$STATUS_CONTEXT" <<<"$CALL" \
   || fail "the status carries the wrong context; 5b makes '$STATUS_CONTEXT' required and a
       mismatch would block every PR forever. Call was: $CALL"
-printf '%s' "$CALL" | grep -q 'state=success' \
+grep -q 'state=success' <<<"$CALL" \
   || fail "an APPROVE did not map to state=success. Call was: $CALL"
 ok "APPROVE maps to state=success on context $STATUS_CONTEXT"
 
-printf '%s' "$CALL" | grep -q "target_url=$COMMENT_URL_FIXTURE" \
+grep -q "target_url=$COMMENT_URL_FIXTURE" <<<"$CALL" \
   || fail "the status did not carry the PR-comment URL --post had just created, so a human
       clicking the check lands nowhere. Call was: $CALL"
 ok "target_url is the PR comment URL --post actually created"
@@ -1164,10 +1215,10 @@ run_status_reviewer "$N2" --post
 CALL="$(status_call "$N2")"
 [ -n "$CALL" ] || fail "a REQUEST CHANGES review posted no status at all; the PR would look
       unreviewed rather than refused"
-printf '%s' "$CALL" | grep -q 'state=failure' \
+grep -q 'state=failure' <<<"$CALL" \
   || fail "REQUEST CHANGES did not map to state=failure. A reviewer that only ever posts success
       is a gate that cannot refuse. Call was: $CALL"
-printf '%s' "$CALL" | grep -q 'state=success' \
+grep -q 'state=success' <<<"$CALL" \
   && fail "a REQUEST CHANGES review posted state=success. Call was: $CALL"
 ok "REQUEST CHANGES maps to state=failure (the gate can refuse)"
 
@@ -1228,7 +1279,7 @@ run_status_reviewer "$N6" --post
 CALL="$(status_call "$N6")"
 [ -n "$CALL" ] || fail "a failed PR comment took the status down with it; the comment and the
       gate are independent"
-printf '%s' "$CALL" | grep -q 'target_url=' \
+grep -q 'target_url=' <<<"$CALL" \
   && fail "with no comment URL available the reviewer invented a target_url: $CALL"
 ok "no comment URL means no target_url (omitted, not invented)"
 
@@ -1313,7 +1364,7 @@ run_converge() { run_converge_at "$W2/skel" "$1" "$2" "${3:-1}"; }
 receipt_world() {
   local dir="$1" n="$2"
   mkdir -p "$dir"
-  git init -q --bare "$dir/origin"
+  git init -q --bare "$dir/origin" && git -C "$dir/origin" symbolic-ref HEAD refs/heads/main
   git init -q "$dir/skel"
   G -C "$dir/skel" commit -q --allow-empty -m c1
   git -C "$dir/skel" branch -M main
@@ -1722,7 +1773,7 @@ done
 $(sed 's/^/        /' "$W2/p3-1.out")"
 ok "gate 40 stops after its round budget (2), not once per scheduled run forever"
 
-grep -q "drift round(s) -- a human resolves this one" "$W2/p3-5.out" \
+grep -q "drift round(s) -- review-redrive.py re-offers it for review" "$W2/p3-5.out" \
   || fail "the capped run skipped for the WRONG REASON: it must stop at the DRIFT cap, not at
       gate 10 or gate 20. It said: $(grep -i skip "$W2/p3-5.out" | head -1)"
 ok "it stopped at the drift cap, not as approved or unreviewed"
@@ -2095,7 +2146,8 @@ EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$d/gh-calls.log"
 case "\$1 \$2" in
-  "pr diff")    [ "$mode" = "fail-diff" ] && exit 1 ;;   # the PR context fetch (2026-10-13)
+  "pr diff")    [ "$mode" = "fail-diff" ] && exit 1
+                printf 'diff --git a/x b/x\n' ;;   # the PR context fetch (2026-10-13); 0 bytes is refused since ASK-6292
   "pr view")    printf '$oid\tsecond opinion under test\n' ;;
   "pr comment") printf '$COMMENT_URL_FIXTURE\n' ;;
 esac
@@ -2134,15 +2186,15 @@ CALL="$(status_call "$Q1")"
 [ -n "$CALL" ] || fail "THE DEFECT: --engine codex posted NOTHING to GitHub, so there is no
       independent second opinion any gate could ever read. gh was called with:
 $(sed 's/^/        /' "$Q1/gh-calls.log")"
-printf '%s' "$CALL" | grep -q "context=$CODEX_CONTEXT" \
+grep -q "context=$CODEX_CONTEXT" <<<"$CALL" \
   || fail "the codex engine did not post context '$CODEX_CONTEXT'. Call was: $CALL"
-printf '%s' "$CALL" | grep -q "statuses/$SHA_A" \
+grep -q "statuses/$SHA_A" <<<"$CALL" \
   || fail "the codex status went to a sha the reviewer never read. Call was: $CALL"
-printf '%s' "$CALL" | grep -q 'state=success' \
+grep -q 'state=success' <<<"$CALL" \
   || fail "an APPROVE WITH NITS codex review did not map to state=success. Call was: $CALL"
 ok "--engine codex posts $CODEX_CONTEXT=success on the sha it read"
 
-printf '%s' "$CALL" | grep -qi 'degraded' \
+grep -qi 'degraded' <<<"$CALL" \
   && fail "a healthy codex review was marked DEGRADED: $CALL"
 [ ! -s "$Q1/claude-calls.log" ] \
   || fail "the Opus fallback ran on a HEALTHY codex review, so every PR pays for two model
@@ -2170,9 +2222,9 @@ Q2="$W2/eng-block"
 mk_engine_stubs "$Q2" "$SHA_A" ok "$CODEX_BLOCKED"
 run_engine_reviewer "$Q2" --post --engine codex
 CALL="$(status_call "$Q2")"
-printf '%s' "$CALL" | grep -q 'state=failure' \
+grep -q 'state=failure' <<<"$CALL" \
   || fail "a REQUEST CHANGES codex review did not map to state=failure. Call was: $CALL"
-printf '%s' "$CALL" | grep -q "context=$CODEX_CONTEXT" \
+grep -q "context=$CODEX_CONTEXT" <<<"$CALL" \
   || fail "the refusing status carries the wrong context: $CALL"
 ok "a REQUEST CHANGES codex review maps to state=failure (the second opinion can refuse)"
 
@@ -2188,7 +2240,7 @@ CALL="$(status_call "$Q3")"
 [ -n "$CALL" ] || fail "THE DEFECT: codex exited non-zero and the reviewer posted NO status at all.
       Once $CODEX_CONTEXT is a required check that wedges every PR in the fleet forever. gh saw:
 $(sed 's/^/        /' "$Q3/gh-calls.log")"
-printf '%s' "$CALL" | grep -q "context=$CODEX_CONTEXT" \
+grep -q "context=$CODEX_CONTEXT" <<<"$CALL" \
   || fail "the fallback filled the wrong slot: $CALL"
 ok "codex down: the Opus fallback still fills $CODEX_CONTEXT"
 
@@ -2211,11 +2263,11 @@ FINDINGS:
 ' > "$Q3B/claude-body.txt"
 run_engine_reviewer "$Q3B" --post --engine codex
 CALL="$(status_call "$Q3B")"
-printf '%s' "$CALL" | grep -q 'state=success' \
+grep -q 'state=success' <<<"$CALL" \
   && fail "THE DEFECT CODEX FOUND: the Opus fallback was cut off mid-FINDINGS and the reviewer
       posted state=success on the REQUIRED context anyway. An unclosed block derives APPROVE, so
       this is a green gate for a review that said nothing. Call was: $CALL"
-printf '%s' "$CALL" | grep -q 'state=failure' \
+grep -q 'state=failure' <<<"$CALL" \
   || fail "a truncated fallback posted neither success nor failure, so the gate state is
       unreadable. Call was: ${CALL:-<no status posted>}"
 ok "a truncated Opus fallback posts state=failure, never a green required gate"
@@ -2224,7 +2276,7 @@ ok "a truncated Opus fallback posts state=failure, never a green required gate"
   || fail "codex failed and no fallback reviewer ran at all, so the slot was filled by nothing"
 ok "codex down: the Opus fallback reviewer actually ran"
 
-printf '%s' "$CALL" | grep -qi 'degraded' \
+grep -qi 'degraded' <<<"$CALL" \
   || fail "THE DEFECT: the fallback filled $CODEX_CONTEXT with NO degraded marker. Both statuses
       now come from one model family and the status text says nothing about it. Call was: $CALL"
 ok "the fallback's status description marks the slot DEGRADED"
@@ -2245,7 +2297,7 @@ Q4="$W2/eng-empty"
 mk_engine_stubs "$Q4" "$SHA_A" empty ""
 run_engine_reviewer "$Q4" --post --engine codex
 CALL="$(status_call "$Q4")"
-printf '%s' "$CALL" | grep -q 'state=success' \
+grep -q 'state=success' <<<"$CALL" \
   && fail "THE DEFECT: codex returned an EMPTY review and the reviewer posted state=success. An
       empty answer read as 'no findings survived reproduction' green-lights a PR nobody read.
       Call was: $CALL"
@@ -2255,7 +2307,7 @@ Q4B="$W2/eng-trunc"
 mk_engine_stubs "$Q4B" "$SHA_A" ok "$CODEX_TRUNCATED"
 run_engine_reviewer "$Q4B" --post --engine codex
 CALL="$(status_call "$Q4B")"
-printf '%s' "$CALL" | grep -q 'state=success' \
+grep -q 'state=success' <<<"$CALL" \
   && fail "THE DEFECT: codex output that opens 'FINDINGS:' and is then cut off derived APPROVE.
       The findings range runs to EOF, so a truncated stream reads as a clean review and the
       prose 'VERDICT: APPROVE' above it confirms the lie. Call was: $CALL"
@@ -2304,16 +2356,41 @@ cat "$Q3/codex-body.txt"
 EOF
 printf '%s' "$CODEX_NOISY_APPROVE" > "$Q3/codex-body.txt"
 chmod +x "$Q3/bin/codex"
+# THE ROUND CAP IS LIFTED FOR THE RECOVERY RUNS (ASK-3824). Q3 already holds 3
+# usable rounds, so with the default cap of 3 this 4th call refused at the cap
+# BEFORE codex was asked, and the cap's own ticket was the "second page" this
+# case counted. It passed without ever reaching the recovery path. The cap no
+# longer pages (cap-ladder.py reads its marker), which is what exposed it.
+# The env var is gone (ASK-6627). The lift is the ladder's own raise token, written with the real
+# helper under the fixture HOME, for the slug the earlier rounds recorded.
+_q3dir="$Q3/home/.config/kipi/pr-reviews/codex"
+_q3key="$(ls "$_q3dir" | sed -n 's/^\(.*\)__pr-901-.*\.md$/\1/p' | head -1)"
+_q3slug="$(printf '%s' "$_q3key" | sed 's#_#/#')"
+[ -n "$_q3key" ] || fail "no review file for PR 901 under $_q3dir; the raise has no slug to name"
+python3 "$ROOT/q-system/.q-system/scripts/review-rounds.py" raise --dir "$_q3dir" --slug "$_q3slug" --pr 901 \
+  --at q3 --ladder-log "$Q3/home/.local/state/kipi/cap-ladder/raises.jsonl" >/dev/null
 run_engine_reviewer "$Q3" --post --engine codex
 [ "$(pages_in "$Q3")" = "2" ] \
   || fail "codex recovered and the founder was never told independence was restored (pages:
       $(pages_in "$Q3"), want 2). Without it the operator cannot tell a live second opinion from
       an Opus stand-in. Pages were:
 $(sed 's/^/        /' "$Q3/pages.txt")"
+# One raise lifts ONE round, so the healthy second run needs its own token, and must prove it
+# reached codex: a run refused at the cap re-pages nothing, which made this check unable to fail
+# (PR #1225 round 2, minor).
+_before_calls="$(wc -l < "$Q3/codex-calls.log" | tr -d ' ')"
+python3 "$ROOT/q-system/.q-system/scripts/review-rounds.py" raise --dir "$_q3dir" --slug "$_q3slug" --pr 901 \
+  --at q3b --ladder-log "$Q3/home/.local/state/kipi/cap-ladder/raises.jsonl" >/dev/null
 run_engine_reviewer "$Q3" --post --engine codex
+[ "$(wc -l < "$Q3/codex-calls.log" | tr -d ' ')" -gt "$_before_calls" ] \
+  || fail "the healthy second run never reached codex, so the no-re-page check below is vacuous"
 [ "$(pages_in "$Q3")" = "2" ] \
   || fail "a healthy run re-paged recovery: $(cat "$Q3/pages.txt")"
 ok "recovery pages once on the way out of degraded mode, then goes quiet"
+grep -q "independent" "$Q3/pages.txt" && ! grep -q "round cap" "$Q3/pages.txt" \
+  || fail "the second page is not the recovery page: $(cat "$Q3/pages.txt")"
+ok "the second page is the recovery page itself, not a cap ticket"
+unset KIPI_REVIEW_MAX_ROUNDS
 
 # --- Q7. the ADVISORY engine cannot answer for the gate -----------------------
 # The INVARIANT is direction-free and is the reason this case exists: whichever
@@ -2343,11 +2420,11 @@ CALL_EXPLICIT="$(status_call "$Q7")"
       outage this flip exists to end. codex saw: $(cat "$Q7/codex-calls.log")"
 ok "--engine claude never shells codex"
 
-printf '%s' "$CALL_EXPLICIT" | grep -q "context=$CLAUDE_CONTEXT" \
+grep -q "context=$CLAUDE_CONTEXT" <<<"$CALL_EXPLICIT" \
   || fail "--engine claude did not post the REQUIRED context '$CLAUDE_CONTEXT'. claude is the
       PRIMARY engine since 2026-09-06, so every PR would block forever waiting on a status
       nobody posts. Call was: $CALL_EXPLICIT"
-printf '%s' "$CALL_EXPLICIT" | grep -q "context=$CODEX_CONTEXT" \
+grep -q "context=$CODEX_CONTEXT" <<<"$CALL_EXPLICIT" \
   && fail "--engine claude posted the ADVISORY context '$CODEX_CONTEXT' as well. One engine
       answers one slot; posting both is the two-writers defect. Call was: $CALL_EXPLICIT"
 ok "--engine claude posts the required $CLAUDE_CONTEXT and not the advisory slot"
@@ -2373,14 +2450,16 @@ CALL_DEFAULT="$(status_call "$Q7D")"
   || fail "THE DEFECT: the default path shelled codex. codex is ADVISORY since 2026-09-06 and is
       currently out of credits, so any default-path dependency on it re-creates the silent
       outage this flip exists to end. codex saw: $(cat "$Q7D/codex-calls.log")"
-printf '%s' "$CALL_DEFAULT" | grep -q "context=$STATUS_CONTEXT" \
+grep -q "context=$STATUS_CONTEXT" <<<"$CALL_DEFAULT" \
   || fail "the default engine stopped posting '$STATUS_CONTEXT', which is a REQUIRED context.
       Every PR in the repo would block forever. Call was: $CALL_DEFAULT"
-printf '%s' "$CALL_DEFAULT" | grep -q 'state=success' \
+grep -q 'state=success' <<<"$CALL_DEFAULT" \
   || fail "the default engine's APPROVE no longer maps to state=success: $CALL_DEFAULT"
-printf '%s' "$CALL_DEFAULT" | grep -qi 'degraded' \
+grep -qi 'degraded' <<<"$CALL_DEFAULT" \
   && fail "the default engine's status is marked degraded even though claude answered: $CALL_DEFAULT"
 ok "the default engine is claude and still posts $STATUS_CONTEXT=success (branch protection intact)"
+# RULE-2026-11-11-C, memory note `codex-out-of-credits-since-2026-09-16` (ASK-7149): a codex
+# outage never blocks a review; claude is the default engine that posts the gate status.
 
 # --- Q7U. an UNUSABLE answer from the PRIMARY engine never greens the gate -----
 # THE DEFECT THIS CASE WAS WRITTEN FROM (review of PR #319, reproduced before the
@@ -2410,11 +2489,11 @@ Q7U="$W2/eng-default-truncated"
 mk_engine_stubs "$Q7U" "$SHA_A" fail "" "$CODEX_TRUNCATED"
 run_engine_reviewer "$Q7U" --post
 CALL_TRUNC="$(status_call "$Q7U")"
-printf '%s' "$CALL_TRUNC" | grep -q "context=$STATUS_CONTEXT" \
+grep -q "context=$STATUS_CONTEXT" <<<"$CALL_TRUNC" \
   || fail "the truncated-primary case posted no '$STATUS_CONTEXT' at all. This case is about the
       STATE on that context, so a missing context means the case is testing nothing.
       Call was: $CALL_TRUNC"
-printf '%s' "$CALL_TRUNC" | grep -q 'state=success' \
+grep -q 'state=success' <<<"$CALL_TRUNC" \
   && fail "THE DEFECT: the PRIMARY engine exited 0 with a truncated, unclosed FINDINGS block and
       the REQUIRED context '$STATUS_CONTEXT' went GREEN. A green required gate over a review
       nobody read is the worst outcome available in this script, and it releases the PR to
@@ -2466,7 +2545,7 @@ run_engine_reviewer "$Q7F" --post
   || fail "THE DEFECT: the PRIMARY engine failed and the reviewer still exited 0. A caller that
       branches on the exit code reads a total outage as a completed review."
 CALL_DOWN="$(status_call "$Q7F")"
-printf '%s' "$CALL_DOWN" | grep -q 'state=success' \
+grep -q 'state=success' <<<"$CALL_DOWN" \
   && fail "THE DEFECT: the PRIMARY engine was DOWN and a green status was posted anyway. There is
       no fallback in this direction, so nothing reviewed anything. Call was: $CALL_DOWN"
 [ ! -s "$Q7F/codex-calls.log" ] \
@@ -2565,7 +2644,8 @@ ok "codex is invoked with --skip-git-repo-check"
 # `codex exec` READS STDIN and hangs without a redirect (observed: "Reading
 # additional input from stdin..."). A stub cannot prove the redirect exists --
 # it would just inherit the suite's stdin -- so this is asserted on the source.
-grep -q 'codex exec.*</dev/null' "$REVIEWER" \
+# fleet-run.sh codex-exec execs codex with this same stdin (ASK-7393).
+grep -qE 'codex[- ]exec.*</dev/null' "$REVIEWER" \
   || fail "the codex dispatch has no </dev/null. codex exec reads stdin and hangs without it;
       at 3am that is a review that never returns until the 2400s bound kills it."
 ok "the codex dispatch redirects stdin from /dev/null"
@@ -2609,6 +2689,9 @@ gh_arm() {
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$ARMLOG"
 case "\$*" in
+  # The reviewer refuses an --issue its PR does not name (ASK-6916); the branch
+  # read names it. CI caught this as rc=1 on the ASK-5847 check.
+  *"headRefName,body"*)                        printf 'sana/ask-aaa\n\n' ;;
   "pr list"*)                                  echo $1 ;;
   "pr view $1 --json mergeStateStatus"*)       echo $2 ;;
   "pr view $1 --json headRefOid"*)             echo $3 ;;
@@ -2747,7 +2830,7 @@ ok "the closing line on an armed PR says GitHub merges it, not a human"
 # the arm has to fire on THAT number.
 R_ARM2="$W2/repo-arm2"
 mkdir -p "$R_ARM2"
-git init -q --bare "$R_ARM2/origin"
+git init -q --bare "$R_ARM2/origin" && git -C "$R_ARM2/origin" symbolic-ref HEAD refs/heads/main
 git init -q "$R_ARM2/skel"
 G -C "$R_ARM2/skel" commit -q --allow-empty -m "base commit"
 git -C "$R_ARM2/skel" branch -M main
@@ -2855,7 +2938,7 @@ ok "a re-run on an already-armed PR: no call, no warning, no error"
 # whatever branch the cwd happens to be on.
 R_ARM5="$W2/repo-arm5"
 mkdir -p "$R_ARM5"
-git init -q --bare "$R_ARM5/origin"
+git init -q --bare "$R_ARM5/origin" && git -C "$R_ARM5/origin" symbolic-ref HEAD refs/heads/main
 git init -q "$R_ARM5/skel"
 G -C "$R_ARM5/skel" commit -q --allow-empty -m "base commit"
 git -C "$R_ARM5/skel" branch -M main
@@ -2894,6 +2977,9 @@ gh_arm_probe() {
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "$ARMLOG"
 case "\$*" in
+  # The reviewer refuses an --issue its PR does not name (ASK-6916); the branch
+  # read names it. CI caught this as rc=1 on the ASK-5847 check.
+  *"headRefName,body"*)                        printf 'sana/ask-aaa\n\n' ;;
   "pr list"*)                                  echo $1 ;;
   "pr view $1 --json mergeStateStatus"*)       echo $2 ;;
   "pr view $1 --json headRefOid"*)             echo $3 ;;
@@ -3831,8 +3917,10 @@ $(cat "$W2/pages.txt")"
 grep -qi "receipt" "$W2/pages.txt" \
   || fail "the page does not name the receipt at all, so the operator is woken by a PR that
       silently never merges: $(cat "$W2/pages.txt")"
-grep -qi "needs a human" "$W2/pages.txt" \
-  || fail "the page reports the receipt miss without saying anyone has to act on it:
+# ASK-4012: the page names WHAT acts on it, never "needs a human" (founder, 2026-11-08,
+# "There is no someone"). Its alert ticket goes to linear-alert-triage.py.
+grep -q "linear-alert-triage.py" "$W2/pages.txt" \
+  || fail "the page reports the receipt miss without naming what acts on it:
 $(cat "$W2/pages.txt")"
 grep -q "sana/ask-905" "$W2/pages.txt" \
   || fail "the page names no branch, so the operator cannot act on it without reading the log --
@@ -4136,8 +4224,8 @@ grep -qi "head_sha" "$W2/pages.txt" \
   || fail "the page reports a receipt miss without naming WHY, so it reads identically to a
       broken worktree or a refused commit -- and the fix for those does not fix this one.
       The operator needs a re-review, not a git command: $(cat "$W2/pages.txt")"
-grep -qi "needs a human" "$W2/pages.txt" \
-  || fail "the page names the unpinned record without saying anyone has to act on it:
+grep -q "linear-alert-triage.py" "$W2/pages.txt" \
+  || fail "the page names the unpinned record without naming what acts on it:
 $(cat "$W2/pages.txt")"
 grep -qi "now carries it" "$W2/conv-nopin.out" \
   && fail "no receipt for ASK-920 was written and the log claims origin now carries one:

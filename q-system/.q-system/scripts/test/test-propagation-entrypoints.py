@@ -93,6 +93,10 @@ EXEMPT = {
     # ASK-1965: the earlier reason said the SOURCE was a synthetic fixture too.
     # It is not: build_fleet's cp -R reads the real repo tree ($REAL). Only the
     # destination is synthetic, which is the half that makes this safe.
+    "test-kipi-update-target-gate-preflight.sh": "ASK-3621 harness: same shape as "
+    "the reach-preflight harness. Its cp -R in build() READS the real tree and "
+    "WRITES a throwaway skeleton under mktemp -d; no instance is a destination "
+    "and only --dry-run is ever invoked",
     "test-kipi-update-reach-preflight.sh": "a test harness for the reach "
     "preflight; the match first_match() returns is the `cp -R` in build_fleet, "
     "which READS the real repo's q-system/ and WRITES it into a throwaway "
@@ -126,6 +130,9 @@ EXEMPT = {
     "and destination are both synthetic fixtures under mktemp -d",
     "test-kipi-update-cache-exclusion.sh": "test harness; its cp -R source and "
     "destination are both synthetic fixtures under mktemp -d",
+    "test-kipi-update-dry-model-size.sh": "ASK-5898 harness: its cp -R in "
+    "build_fleet READS the real tree and WRITES a throwaway skeleton under "
+    "mktemp -d; no instance is a destination and only --dry-run is ever invoked",
     "test-kipi-update-config-commit-unwind.sh": "test harness; it copies the "
     "updater into a throwaway skeleton fixture, never into an instance",
     "test-kipi-update-dataloss-guards.sh": "test harness; its cp -R source and "

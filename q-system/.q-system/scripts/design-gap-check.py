@@ -77,7 +77,7 @@ AXES = [
      "The property is that CONTROLS RESPOND, and it holds tightly across the set: figma "
      "0.95, notion 1.12, squarespace 1.15, calendly 1.58, stripe 5.15 transitions per "
      "control. A ratio transfers to a site of any size; an absolute count is a measure of "
-     "how big somebody's navigation is."),
+     "how big one site's navigation is."),
     ("transitioned", "elements that respond to the pointer",
      lambda d: _n(d, "motion", "transitioned"), False,
      "NOT FLOORED, and this floor was REMOVED AFTER IT FAILED A PAGE, which is the "
@@ -428,6 +428,16 @@ def report(round_dir: Path, url_base: str, refs: Path, write: bool) -> int:
         got = probe_pages(round_dir, url_base, names)
     except Exception as e:  # playwright missing, a page that will not load
         print(f"could not measure: {e}", file=sys.stderr)
+        return COULD_NOT_MEASURE
+
+    # Last of the could-not-measure checks, so a more precise reason is named first; before the
+    # verdict, because ink_for reads a missing picture as no ink and the page would land below the floor.
+    absent = [name for name in names if not (round_dir / f"{Path(name).stem}.png").is_file()]
+    if absent:
+        missing = round_dir / f"{Path(absent[0]).stem}.png"
+        print(f"could not measure: {missing} is missing ({len(absent)} of {len(names)} screenshots). "
+              "If this copy leaves pictures out, bring them back with: git sparse-checkout disable. "
+              "Otherwise run the round's shoot.py.", file=sys.stderr)
         return COULD_NOT_MEASURE
 
     print(f"GAP TO THE EXEMPLARS: {', '.join(sorted(ex))}")

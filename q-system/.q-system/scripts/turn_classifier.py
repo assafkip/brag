@@ -4,7 +4,8 @@
 Shared by every UserPromptSubmit injector in this directory (voice-dna-loader.py,
 lessons-inject.py, knowledge-inject.py), so they agree. An instance-local hook can
 load it by path from the synced tree and must fail open when it is absent.
-Tests: test_turn_classifier.py. Stdlib only, no I/O.
+Tests: test_turn_classifier.py. Stdlib only. No I/O, except one appended line under
+~/.config/kipi when a fleet job finds run_type.py missing (_record_failopen).
 
 WHY (ASK-2511, 2026-10-06). Each injector had its own keyword trigger and none of
 them looked at the SHAPE of the turn. A background task-notification is a block of
@@ -31,6 +32,7 @@ Classes:
 """
 from __future__ import annotations
 
+import os
 import re
 from pathlib import Path
 
@@ -161,8 +163,56 @@ _SILENT = {
 }
 
 
+_RUN_TYPE = None
+
+
+def _run_type():
+    """run_type.py by path, or False when absent: fail open, say why on stderr."""
+    global _RUN_TYPE
+    if _RUN_TYPE is None:
+        import importlib.util
+        import sys
+        try:
+            lib = Path(__file__).resolve().parent / "run_type.py"
+            spec = importlib.util.spec_from_file_location("run_type", lib)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            _RUN_TYPE = mod
+        except Exception as exc:
+            msg = f"turn_classifier: run_type unavailable, fleet-job cut OFF: {exc!r}"
+            sys.stderr.write(msg + "\n")
+            try:  # hooks run 2>/dev/null; keep one visible record (PR #953 review)
+                _record_failopen(msg)
+            except Exception:
+                pass
+            _RUN_TYPE = False
+    return _RUN_TYPE
+
+
+def _record_failopen(msg: str) -> None:
+    """Append one line to $KIPI_STATE_DIR/run-type-failopen.log, default ~/.config/kipi
+    like every other KIPI_STATE_DIR reader (round-3 review). Not $TMPDIR: the PR
+    reviewer deletes its TMPDIR at run end (round 2). O_NOFOLLOW: a planted symlink
+    is refused, not followed. Fleet-shaped env only, run_type's predicate inlined
+    because run_type is the missing piece: an interactive turn was never going to
+    be cut, and one line per founder turn grew the file with nothing to say (round 3)."""
+    if not ((os.environ.get("KIPI_AGENT") or "").strip()
+            and (os.environ.get("CLAUDE_CODE_ENTRYPOINT") or "").strip().startswith("sdk")):
+        return
+    d = Path(os.environ.get("KIPI_STATE_DIR") or Path.home() / ".config" / "kipi")
+    d.mkdir(parents=True, exist_ok=True)
+    fd = os.open(d / "run-type-failopen.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "a") as fh:
+        fh.write(msg + "\n")
+
+
 def should_inject(prompt: str, hook: str = "default") -> bool:
     """False means this injector stays silent on this turn."""
+    # Run type before turn shape (ASK-6020): a fleet job's brief is multi-line, so
+    # classify() calls it "writing" and every injector fired on every worker run.
+    rt = _run_type()
+    if rt and rt.skip_injection(hook):
+        return False
     return classify(prompt) not in _SILENT.get(hook, _SILENT["default"])
 
 
@@ -186,8 +236,12 @@ def should_inject(prompt: str, hook: str = "default") -> bool:
 SHARES = {
     # 175 of 176 lessons fit in 5000; the largest (4,777 bytes) plus the
     # header needs 5,400, and a share that can never carry a lesson whole
-    # starves it silently.
-    "lessons-inject": 5500,
+    # starves it silently. Raised 5500 -> 6000 on 2026-10-31: the 27 lessons in
+    # PR #585 include one of 5,021 bytes, and the guard test
+    # (test_the_largest_real_lesson_fits_the_lessons_share) went red on the
+    # weekly lessons PR, which would have blocked the fleet's learning from
+    # shipping. 6000 leaves room for a 5,400-byte lesson.
+    "lessons-inject": 6000,
     "knowledge-inject": 4000,
 }
 # The cap on ADVISORY bytes per turn. Voice is outside it (see above).

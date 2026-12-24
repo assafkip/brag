@@ -3,6 +3,10 @@
 # A run killed mid-loop (launchd reap, SIGKILL, reboot) leaves its pair behind
 # and nothing ever sweeps them.
 set -uo pipefail
+# This suite stubs `claude` as the runner, so it asks for the Claude seat out loud;
+# without it the build and review route (RULE-2026-12-19-ROUTE, ASK-7393) would send
+# the run to fleet-run.sh and Bedrock. model_route.py reads this.
+export KIPI_ROUTE_SEAT=claude
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../../.." && pwd)"
 WORKER="$ROOT/q-system/.q-system/scripts/linear-worker.sh"
 WORK="$(mktemp -d)"; trap 'kill "${SRV_PID:-}" 2>/dev/null; rm -rf "$WORK"' EXIT
@@ -42,7 +46,7 @@ STATE="$WORK/state"; mkdir -p "$STATE"
 : > "$STATE/linear-worker-runout.99002"
 echo "before: $(ls "$STATE" | grep -c 'env-halt\.\|runout\.') orphan file(s)"
 
-mkdir -p "$WORK/p"; git init --quiet --bare "$WORK/p/origin.git"; git init --quiet "$WORK/p/kipi-system"
+mkdir -p "$WORK/p"; git init --quiet --bare "$WORK/p/origin.git" && git -C "$WORK/p/origin.git" symbolic-ref HEAD refs/heads/main; git init --quiet "$WORK/p/kipi-system"
 git -C "$WORK/p/kipi-system" config user.email t@t; git -C "$WORK/p/kipi-system" config user.name t
 : > "$WORK/p/kipi-system/seed"; git -C "$WORK/p/kipi-system" add seed
 git -C "$WORK/p/kipi-system" commit --quiet -m seed

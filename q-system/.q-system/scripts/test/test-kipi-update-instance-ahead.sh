@@ -28,10 +28,10 @@ build() {
   mkdir -p "$sk/q-system/.q-system/scripts" "$sk/q-system/.q-system/state" \
            "$sk/q-system/hooks" "$sk/plugins/demo" "$sk/.claude/rules"
   for f in kipi-update.sh kipi-update-preserve-scan.py kipi-update-deletion-guard.py \
-           kipi-update-instance-ahead.py validate-separation.py; do
+           kipi-update-instance-ahead.py kipi-update-shipped-blobs.py validate-separation.py; do
     cp "$ROOT/$f" "$sk/$f"
   done
-  for f in propagation-leak-gate.py containment-targets.py fleet-replica-divergence.py; do
+  for f in propagation-leak-gate.py containment-targets.py fleet-replica-divergence.py skeleton_bytes.py; do
     if [ -f "$ROOT/q-system/.q-system/scripts/$f" ]; then
       cp "$ROOT/q-system/.q-system/scripts/$f" "$sk/q-system/.q-system/scripts/$f"
     fi
@@ -104,6 +104,11 @@ assert_the_dry_run_names_every_ahead_file_and_only_those() {
   build "$work"
   bash "$sk/kipi-update.sh" --dry-run >"$work/out" 2>&1 || true
   expect_report "$work/out"
+  # ASK-5855 (PR #911 review): the per-file fallback prints the same report, so
+  # only its WARN tells a silent slide back to the 45x slower path apart.
+  if grep -q 'batch instance-ahead filter failed' "$work/out"; then
+    fail "the batch instance-ahead filter failed and the scan fell back to per-file checks"
+  fi
   echo "PASS: the dry run names the four ahead files with defs or hunks, stays quiet on the older shipped version, and repeats them in the summary"
 }
 
@@ -150,7 +155,10 @@ path = sys.argv[1]
 text = open(path, encoding="utf-8").read()
 needle = "while IFS='|' read -r name path prefix itype declared; do"
 assert text.count(needle) == 1, "main loop header moved; update the mutant"
-text = text.replace(needle, "fleet_authored_blob() { return 0; }\n" + needle)
+# ASK-5855: the scan asks the batch filter first and fleet_authored_blob only on
+# its fallback path, so "everything shipped" is forced on both.
+text = text.replace(needle, "fleet_authored_blob() { return 0; }\n"
+                    "instance_ahead_batch_filter() { cat >/dev/null; }\n" + needle)
 open(path, "w", encoding="utf-8").write(text)
 PY
   bash "$sk/kipi-update.sh" --dry-run >"$work/out" 2>&1 || true
@@ -160,7 +168,232 @@ PY
   echo "PASS: forcing every blob to read as shipped silences the report (the shipped-blob check is load-bearing)"
 }
 
+# ------------------------------------------------------------------ property 5
+# ASK-2901 (engine parity). The voiceloop engine flows skeleton -> instance.
+# consulting's copy is the exporter's source, but every change there is a CARRY of
+# a skeleton commit, so an instance copy the skeleton never shipped is work the
+# rsync is about to destroy (the roll-back scar of 2026-09-06). The report above
+# is advisory and the fleet jobs run without --refuse-instance-ahead, so the
+# engine path refuses on its own. A deliberately narrow refusal: the other ahead
+# files in the fixture (property 3) still land.
+# v1 and v2 differ in SIZE on purpose: rsync's quick check skips a same-size,
+# same-second file, so same-length versions made the "behind" case look like a
+# sync that never wrote (measured while building this, 2026-11-18).
+add_voiceloop() {
+  local work="$1" mode="$2" sk="$work/skel" inst="$work/inst"
+  mkdir -p "$sk/plugins/kipi-core/voiceloop" "$inst/plugins/kipi-core/voiceloop"
+  printf 'RULE = 1  # first shipped\n' > "$sk/plugins/kipi-core/voiceloop/engine.py"
+  ( cd "$sk" && G add -A -f plugins && G commit -qm vl-v1 )
+  printf 'RULE = 2\n' > "$sk/plugins/kipi-core/voiceloop/engine.py"
+  ( cd "$sk" && G add -A -f plugins && G commit -qm vl-v2 )
+  if [ "$mode" = ahead ]; then
+    printf 'RULE = 2\nLOCAL_FIX = True\n' > "$inst/plugins/kipi-core/voiceloop/engine.py"
+  else
+    printf 'RULE = 1  # first shipped\n' > "$inst/plugins/kipi-core/voiceloop/engine.py"
+  fi
+  ( cd "$inst" && G add -A -f plugins && G commit -qm inst-vl )
+}
+
+assert_an_ahead_engine_file_refuses_without_any_flag() {
+  local work sk inst; work="$(mktemp -d)"; sk="$work/skel"; inst="$work/inst"
+  build "$work"; add_voiceloop "$work" ahead
+  bash "$sk/kipi-update.sh" >"$work/out" 2>&1 || true
+  grep -q 'voiceloop engine' "$work/out" || fail "an ahead engine file did not refuse: $(tail -n 12 "$work/out")"
+  grep -q 'Failed:  1' "$work/out" || fail "the refused instance was not counted failed"
+  [ "$(G -C "$inst" log -1 --format=%s)" = "inst-vl" ] || fail "the refusal left a commit behind"
+  grep -q 'LOCAL_FIX' "$inst/plugins/kipi-core/voiceloop/engine.py" || fail "the refusal still overwrote the engine file"
+  echo "PASS: an engine file ahead of the skeleton abandons the instance with no flag, nothing written"
+}
+
+assert_a_behind_engine_file_still_syncs() {
+  local work sk inst; work="$(mktemp -d)"; sk="$work/skel"; inst="$work/inst"
+  build "$work"; add_voiceloop "$work" older
+  bash "$sk/kipi-update.sh" >"$work/out" 2>&1 || true
+  grep -q 'Updated: 1' "$work/out" || fail "a BEHIND engine file blocked the sync: $(tail -n 12 "$work/out")"
+  grep -q 'RULE = 2' "$inst/plugins/kipi-core/voiceloop/engine.py" || fail "the behind engine file did not receive the skeleton copy: $(cat "$inst/plugins/kipi-core/voiceloop/engine.py")"
+  echo "PASS: an engine file at an older skeleton version (behind, not ahead) still syncs"
+}
+
+# Codex P1 on PR 836: a tracked instance-only engine file is a deletion record.
+assert_an_instance_only_engine_file_refuses_instead_of_being_deleted() {
+  local work sk inst; work="$(mktemp -d)"; sk="$work/skel"; inst="$work/inst"
+  build "$work"; add_voiceloop "$work" older
+  printf 'local rules\n' > "$inst/plugins/kipi-core/voiceloop/new-rules.txt"
+  ( cd "$inst" && G add -A -f plugins && G commit -qm inst-only )
+  bash "$sk/kipi-update.sh" >"$work/out" 2>&1 || true
+  grep -q 'voiceloop engine' "$work/out" || fail "an instance-only engine file did not refuse: $(tail -n 12 "$work/out")"
+  [ -f "$inst/plugins/kipi-core/voiceloop/new-rules.txt" ] || fail "the instance-only engine file was deleted"
+  echo "PASS: a tracked instance-only engine file refuses the sync instead of being deleted"
+}
+
+# Round 2 review of PR 836: a file the skeleton SHIPPED and later removed holds
+# bytes the skeleton once shipped, so its deletion must propagate, not refuse.
+assert_a_shipped_then_removed_engine_file_still_propagates() {
+  local work sk inst; work="$(mktemp -d)"; sk="$work/skel"; inst="$work/inst"
+  build "$work"; add_voiceloop "$work" older
+  printf 'LEGACY = True\n' > "$sk/plugins/kipi-core/voiceloop/legacy.py"
+  ( cd "$sk" && G add -A -f plugins && G commit -qm vl-legacy )
+  printf 'LEGACY = True\n' > "$inst/plugins/kipi-core/voiceloop/legacy.py"
+  ( cd "$inst" && G add -A -f plugins && G commit -qm inst-legacy )
+  ( cd "$sk" && G rm -q plugins/kipi-core/voiceloop/legacy.py && G commit -qm vl-remove-legacy )
+  bash "$sk/kipi-update.sh" >"$work/out" 2>&1 || true
+  if grep -q 'voiceloop engine' "$work/out"; then
+    fail "a skeleton-intended deletion refused the sync: $(grep -m2 'instance ahead\|voiceloop engine' "$work/out")"
+  fi
+  [ ! -f "$inst/plugins/kipi-core/voiceloop/legacy.py" ] || fail "the shipped-then-removed file was not deleted by the sync"
+  echo "PASS: a skeleton-shipped, later-removed engine file is deleted by the sync, not refused"
+}
+
+# ASK-6783. The updater commits the sync to the running checkout and, until
+# this, nothing carried it to origin: consulting's 2026-12-13 syncs (0cab2f4d,
+# d4e6ee3c, a722264e) went straight onto its checkout's main, skipped review
+# and CI, and broke every Stop there (ASK-7042). The carry must reach origin as
+# a branch plus a PR, never as a push to main, and carry only updater paths.
+# gh is a stub on PATH that records its calls; the origin is a local bare repo.
+assert_the_sync_is_carried_to_origin_through_a_pr_not_main() {
+  local work sk inst origin main_before branch
+  work="$(mktemp -d)"; sk="$work/skel"; inst="$work/inst"; origin="$work/origin.git"
+  build "$work"
+  G init -q --bare -b main "$origin"
+  # Round 2: a tracked file in an instance-owned subtree, dirty at sync time,
+  # is swept into the sync commit by its `git add -u`; it must not be carried.
+  mkdir -p "$inst/q-system/canonical"
+  printf 'client list v1\n' > "$inst/q-system/canonical/client.md"
+  G -C "$inst" add q-system/canonical && G -C "$inst" commit -qm "seed canonical (ASK-3)"
+  # A synced file nobody edited: origin holds the skeleton's own older version of it.
+  # The length changes with each version: rsync skips a same-size file written in the
+  # same second, and a fixture writes them all in one.
+  for v in 1 2+; do
+    printf 'skeleton v%s\n' "$v" > "$sk/q-system/.q-system/scripts/steady.txt"
+    G -C "$sk" add -A -f && G -C "$sk" commit -qm "steady v$v"
+  done
+  printf 'skeleton v1\n' > "$inst/q-system/.q-system/scripts/steady.txt"
+  # settings.json is generated per instance, so the skeleton never holds these bytes.
+  mkdir -p "$inst/.claude" "$sk/.claude"
+  printf '{"model": "instance"}\n' > "$inst/.claude/settings.json"
+  printf '{}\n' > "$sk/.claude/settings.json"
+  cp "$ROOT/kipi-settings-merge.py" "$sk/kipi-settings-merge.py"
+  printf '{"env": {"FROM_TEMPLATE": "1"}, "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "true"}]}]}}\n' > "$sk/settings-template.json"
+  G -C "$sk" add -A -f && G -C "$sk" commit -qm "settings"
+  G -C "$inst" add -A -f && G -C "$inst" commit -qm "seed steady (ASK-3)"
+  G -C "$inst" remote add origin "$origin"
+  G -C "$inst" push -q -u origin main
+  # Founder work on the same checkout, not on origin: it must never ride along.
+  printf 'founder notes\n' > "$inst/notes.md"
+  G -C "$inst" add notes.md && G -C "$inst" commit -qm "founder notes (ASK-1)"
+  # PR #1170 round 1: a system-state commit shares the "fleet updater" prefix,
+  # and a later session commit edits the same file. Neither may ride along.
+  # Under the prefix, where the real producer writes it (round 2 caught the
+  # first version of this fixture sitting at the root, outside every scope).
+  mkdir -p "$inst/q-system/memory"
+  printf 'week 1\n' > "$inst/q-system/memory/weekly.md"
+  G -C "$inst" add q-system/memory && G -C "$inst" commit -qm \
+    "chore: commit system-written state before skeleton sync [no-issue: fleet updater system-state commit]"
+  printf 'week 1\nclient secret\n' > "$inst/q-system/memory/weekly.md"
+  G -C "$inst" commit -qam "chore: update session memory"
+  # A founder edit to a path the sync then overwrites: left out, not carried.
+  printf 'plugin v2 with a local fix\nand a founder line\n' > "$inst/plugins/demo/content.txt"
+  G -C "$inst" commit -qam "founder plugin fix (ASK-2)"
+  printf 'client list v1\nCLIENT: Acme retainer\n' > "$inst/q-system/canonical/client.md"
+  main_before="$(G -C "$origin" rev-parse main)"
+  mkdir -p "$work/bin"
+  cat > "$work/bin/gh" <<GH
+#!/usr/bin/env bash
+echo "\$*" >> "$work/gh.log"
+if [ "\$1 \$2" = "pr list" ]; then
+  [ -f "$work/gh.pr" ] && echo "https://example.invalid/pr/1"
+  exit 0
+fi
+if [ "\$1 \$2" = "pr create" ]; then touch "$work/gh.pr"; echo "https://example.invalid/pr/1"; exit 0; fi
+exit 1
+GH
+  chmod +x "$work/bin/gh"
+  PATH="$work/bin:$PATH" bash "$sk/kipi-update.sh" >"$work/out" 2>&1 || true
+  grep -q 'Updated: 1' "$work/out" || fail "the sync did not land, so the carry was never reached: $(tail -n 15 "$work/out")"
+  [ "$(G -C "$origin" rev-parse main)" = "$main_before" ] || fail "the carry pushed to origin main; it must go through a PR"
+  branch="$(G -C "$origin" for-each-ref --format='%(refname:short)' 'refs/heads/kipi-sync/*')"
+  [ "$branch" = "kipi-sync/main" ] || fail "expected one kipi-sync/main branch, got '$branch': $(grep -i 'carry' "$work/out" || echo 'no carry line')"
+  # steady.txt: origin held the skeleton's own older version, so the sync is carried.
+  [ "$(G -C "$origin" rev-parse "$branch:q-system/.q-system/scripts/steady.txt")" = "$(G -C "$sk" rev-parse "HEAD:q-system/.q-system/scripts/steady.txt")" ] || \
+    fail "the carry branch does not hold the skeleton's synced steady.txt: $(grep -i 'carry\|skeleton_bytes' "$work/out")"
+  # gate.py: origin holds a def the skeleton never shipped (ASK-7575). Consulting PR #1086
+  # put the skeleton's version over 16 such files. It stays, and the line names it.
+  [ "$(G -C "$origin" rev-parse "$branch:q-system/.q-system/scripts/gate.py")" = \
+    "$(G -C "$origin" rev-parse "main:q-system/.q-system/scripts/gate.py")" ] || \
+    fail "the carry put the skeleton's gate.py over an edit merged on origin"
+  grep -q "port the edit to the skeleton: .*q-system/.q-system/scripts/gate.py" "$work/out" || \
+    fail "the left-out edit is not named: $(grep 'sync carry' "$work/out")"
+  # settings.json: carried as this instance generated it, never named as an edit to port.
+  [ "$(G -C "$inst" rev-parse HEAD:.claude/settings.json)" != "$(G -C "$origin" rev-parse main:.claude/settings.json)" ] || \
+    fail "fixture: the sync did not regenerate settings.json, so this proves nothing"
+  [ "$(G -C "$origin" rev-parse "$branch:.claude/settings.json")" = "$(G -C "$inst" rev-parse HEAD:.claude/settings.json)" ] || \
+    fail "the carry dropped the regenerated settings.json"
+  if grep "port the edit to the skeleton" "$work/out" | grep -q "settings.json"; then
+    fail "the generated settings.json is named as an edit to port"
+  fi
+  [ "$(G -C "$origin" rev-parse "$branch^")" = "$main_before" ] || fail "the carry branch is not cut from origin main"
+  if G -C "$origin" cat-file -e "$branch:notes.md" 2>/dev/null; then
+    fail "the founder's own commit rode along on the carry branch"
+  fi
+  # Committed after the push, so origin main never had it.
+  if G -C "$origin" cat-file -e "$branch:q-system/memory/weekly.md" 2>/dev/null; then
+    fail "system-state and session-memory content rode along on the carry branch"
+  fi
+  [ "$(G -C "$origin" show "$branch:q-system/canonical/client.md")" = "client list v1" ] || \
+    fail "a dirty instance-owned file swept into the sync commit was carried"
+  [ "$(G -C "$origin" rev-parse "$branch:plugins/demo/content.txt")" = \
+    "$(G -C "$origin" rev-parse "main:plugins/demo/content.txt")" ] || \
+    fail "a synced path a founder commit also touched was carried"
+  grep -q 'sync carry: left out 2 synced path' "$work/out" || fail "the left-out path is not reported: $(grep 'sync carry' "$work/out")"
+  grep -q -- "pr create --base main --head $branch" "$work/gh.log" || \
+    fail "no PR was opened for $branch: $(cat "$work/gh.log" 2>/dev/null || echo 'gh never called')"
+  grep -q 'SYNC CARRY PR OPENED' "$work/out" || fail "the summary does not name the opened carry"
+  # Re-run with nothing new: same branch tip, no second PR.
+  local tip1; tip1="$(G -C "$origin" rev-parse "$branch")"
+  PATH="$work/bin:$PATH" bash "$sk/kipi-update.sh" >"$work/out2" 2>&1 || true
+  [ "$(G -C "$origin" rev-parse "$branch")" = "$tip1" ] || fail "a re-run with nothing new moved the carry branch"
+  # Round 1: the skeleton moves between two daily runs. The same branch must
+  # fast-forward and the open PR be reused, not a second branch and PR.
+  printf 'skeleton v3++\n' > "$sk/q-system/.q-system/scripts/steady.txt"
+  ( cd "$sk" && G commit -qam skel-v3 )
+  PATH="$work/bin:$PATH" bash "$sk/kipi-update.sh" >"$work/out3" 2>&1 || true
+  [ "$(G -C "$origin" for-each-ref --format='%(refname:short)' 'refs/heads/kipi-sync/*' | wc -l | tr -d ' ')" = "1" ] || \
+    fail "a moved skeleton made a second carry branch: $(G -C "$origin" for-each-ref 'refs/heads/kipi-sync/*')"
+  [ "$(G -C "$origin" show "$branch:q-system/.q-system/scripts/steady.txt")" = "skeleton v3++" ] || \
+    fail "the carry branch did not take the newer sync: $(grep 'sync carry' "$work/out3")"
+  G -C "$origin" merge-base --is-ancestor "$tip1" "$branch" || fail "the carry branch was rewritten, not fast-forwarded"
+  [ "$(grep -c 'pr create' "$work/gh.log")" = "1" ] || fail "a re-run opened a second PR: $(cat "$work/gh.log")"
+  grep -q 'updated the open PR' "$work/out3" || fail "the re-run did not reuse the open PR: $(grep 'sync carry' "$work/out3")"
+  # Round 2 minor: a human commit pushed onto the open carry PR is never
+  # overwritten by the next run.
+  local tip3 human
+  tip3="$(G -C "$origin" rev-parse "$branch")"
+  human="$(printf 'review fix (ASK-4)\n' | G -C "$origin" commit-tree "$tip3^{tree}" -p "$tip3")"
+  G -C "$origin" update-ref "refs/heads/$branch" "$human"
+  printf 'skeleton v4+++\n' > "$sk/q-system/.q-system/scripts/steady.txt"
+  ( cd "$sk" && G commit -qam skel-v4 )
+  PATH="$work/bin:$PATH" bash "$sk/kipi-update.sh" >"$work/out4" 2>&1 || true
+  [ "$(G -C "$origin" rev-parse "$branch")" = "$human" ] || fail "the carry overwrote a human commit on the open PR"
+  grep -q 'holds a commit the carry did not write' "$work/out4" || fail "the skipped carry is not reported: $(grep 'sync carry' "$work/out4")"
+  # PR #1174 round 1 major: an unreachable remote killed the whole fleet run
+  # (exit 128 under set -e) before the summary and the capability gate.
+  G -C "$inst" remote set-url origin "$work/no-such-origin.git"
+  printf 'skeleton v5++++\n' > "$sk/q-system/.q-system/scripts/steady.txt"
+  ( cd "$sk" && G commit -qam skel-v5 )
+  local rc5=0
+  PATH="$work/bin:$PATH" bash "$sk/kipi-update.sh" >"$work/out5" 2>&1 || rc5=$?
+  grep -q '=== Summary ===' "$work/out5" || fail "an unreachable remote ended the run before its summary (rc $rc5): $(tail -n 5 "$work/out5")"
+  grep -q 'SYNC CARRY NOT OPENED.*testinst(remote-unreachable)' "$work/out5" || \
+    fail "an unreachable remote is not named in the carry handoff: $(grep -i 'carry' "$work/out5")"
+  echo "PASS: the sync is carried to origin as one kipi-sync/main branch plus one PR, main untouched, founder, system-state and session commits left out, a moved skeleton fast-forwards the same PR"
+}
+
+assert_the_sync_is_carried_to_origin_through_a_pr_not_main
 assert_the_dry_run_names_every_ahead_file_and_only_those
 assert_the_refuse_flag_abandons_before_any_commit_or_write
 assert_without_the_flag_the_sync_lands_and_the_summary_still_says_so
 assert_the_report_depends_on_the_shipped_blob_check
+assert_an_ahead_engine_file_refuses_without_any_flag
+assert_a_behind_engine_file_still_syncs
+assert_an_instance_only_engine_file_refuses_instead_of_being_deleted
+assert_a_shipped_then_removed_engine_file_still_propagates

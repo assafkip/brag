@@ -34,6 +34,16 @@
 # "The worker said it labelled it" is the claim under test; what Linear was
 # actually asked to do is the answer.
 set -uo pipefail
+# This suite stubs `claude` as the runner, so it asks for the Claude seat out loud;
+# without it the build and review route (RULE-2026-12-19-ROUTE, ASK-7393) would send
+# the run to fleet-run.sh and Bedrock. model_route.py reads this.
+export KIPI_ROUTE_SEAT=claude
+# NOT A BILLING TEST (ASK-4311). This suite stubs `claude` on PATH and tests its
+# own subject, so its runs take the plan path: KIPI_FLEET_API_KEYS=0 makes the
+# worker, the reviewer and the dispatcher call `env -u ANTHROPIC_API_KEY claude`
+# exactly as before the fleet door. The door has its own suites
+# (test_fleet_api_credit.py, test-dispatch-api-key-gate.sh, test-worker-usage-brake.sh).
+export KIPI_FLEET_API_KEYS=0
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_SCRIPTS="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -44,6 +54,9 @@ ok()  { PASS=$((PASS+1)); printf '  ok   %s\n' "$1"; }
 bad() { FAIL=$((FAIL+1)); printf '  FAIL %s\n     %s\n' "$1" "${2:-}"; }
 
 WORK="$(mktemp -d)"
+# The free disk of this Mac decides nothing here (ASK-7562): the worker reads a floor of 0.
+printf '{"refuse_worktree_below_gb": 0}' > "$WORK/reaper.json"
+export KIPI_WORKTREE_REAPER_CONFIG="$WORK/reaper.json"
 trap 'kill "${SRV_PID:-}" 2>/dev/null; rm -rf "$WORK"' EXIT
 
 OPS="$WORK/ops.jsonl"
@@ -176,7 +189,7 @@ cat > "$STUB/claude" <<SH
 #!/usr/bin/env bash
 # ASK-810 blocks on CAPABILITY. ASK-811 does nothing at all -- it is the control
 # that proves the picker still dispatches an unrefused issue.
-if printf '%s' "\$*" | grep -q 'ASK-810'; then
+if grep -q 'ASK-810' <<<"\$*"; then
   printf '%s' "$BLOCK_REASON" > .sana-blocked-capability
 fi
 exit 0
@@ -203,7 +216,7 @@ SH
 new_skel() {  # new_skel <parent-dir>  -> echoes the skeleton path
   local parent="$1" skel="$1/kipi-system"
   mkdir -p "$parent"
-  git init --quiet --bare "$parent/origin.git"
+  git init --quiet --bare "$parent/origin.git" && git -C "$parent/origin.git" symbolic-ref HEAD refs/heads/main
   git init --quiet "$skel"
   git -C "$skel" config user.email t@t; git -C "$skel" config user.name t
   : > "$skel/seed"; git -C "$skel" add seed; git -C "$skel" commit --quiet -m seed

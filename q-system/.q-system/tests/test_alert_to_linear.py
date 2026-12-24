@@ -7,6 +7,7 @@ evidence, not an invention -- an invented fixture would let the dedup pass here
 and still flood Linear on the first real run.
 """
 import importlib.util
+import datetime
 import json
 import os
 import sys
@@ -84,6 +85,53 @@ def test_security_alerts_naming_different_files_stay_one_ticket():
     a = "[ask-317] SECURITY: q-system/.q-system/scripts/claude-integrity-tripwire.py was deleted; restored from git"
     b = "[ask-317] SECURITY: q-system/.q-system/scripts/claude-path-write-guard.py was deleted; restored from git"
     assert mod.fingerprint(a) == mod.fingerprint(b)
+
+
+# --- ASK-6972: a rollup alert's job list is a value, not its identity ---------
+#
+# Verbatim from the Linear tickets each one opened (home prefix and client name replaced with
+# placeholders, see CARVEOUT above). Job names are WORDS, so the number/path/sha
+# scrub left them in and every run with a different job set hashed new: 50 watchdog
+# and 15 fleet tickets in 30 days, one per run, each closed by hand.
+WATCHDOG_6932 = "[kipi-system] launchd watchdog: 23 job issue(s) -- com.alice.account-procurement-sweep (installed but NOT running), com.alice.aistudio-malware-pass (installed but NOT running), com.alice.cua-leads-sweep (installed but NOT running), com.ask.client-a-delivery-check (installed but NOT running), com.ask.client-a-header-contract (installed but NOT running), com.ask.client-a-parser-watchdog (installed but NOT running), com.ask.client-a-report-sync-bluepeak (exit 1), com.ask.client-a-unknown-values (installed but NOT running), com.chief.respond (exit 3), com.kipi.d35-resume (installed but NOT running), com.kipi.fractional-cxo.bolt-on-discovery (installed but NOT running), com.kipi.fractional-cxo.opp-scan (installed but NOT running), com.kipi.linear-alert-triage (exit 1), com.kipi.linear-route-decide (exit 9), com.kipi.sent-mail-audit (exit 2), com.kipi.stall-sweep (exit 1), com.kipi.ticket-watch (exit 1), io.askconsulting.ask-crm-morning-refresh (exit 1), io.askconsulting.ask-reddit-hourly (exit 2), io.askconsulting.podcast-delivery-watch (exit 1), io.askconsulting.podcast-social-deadman (exit 3), com.learned. (2 installed job(s) in a family neither watched nor denylisted), homebrew.mxcl. (1 installed job(s) in a family neither watched nor denylisted)"
+WATCHDOG_6946 = "[kipi-system] launchd watchdog: 22 job issue(s) -- com.alice.account-procurement-sweep (installed but NOT running), com.alice.aistudio-malware-pass (installed but NOT running), com.alice.cua-leads-sweep (installed but NOT running), com.ask.client-a-delivery-check (installed but NOT running), com.ask.client-a-header-contract (installed but NOT running), com.ask.client-a-parser-watchdog (installed but NOT running), com.ask.client-a-report-sync-bluepeak (exit 1), com.ask.client-a-unknown-values (installed but NOT running), com.chief.respond (exit 3), com.kipi.d35-resume (installed but NOT running), com.kipi.fractional-cxo.bolt-on-discovery (installed but NOT running), com.kipi.fractional-cxo.opp-scan (installed but NOT running), com.kipi.linear-alert-triage (exit 1), com.kipi.linear-route-decide (exit 9), com.kipi.sent-mail-audit (exit 2), com.kipi.stall-sweep (exit 1), com.kipi.ticket-watch (exit 1), io.askconsulting.ask-crm-morning-refresh (exit 1), io.askconsulting.ask-problem-bank (exit 2), io.askconsulting.podcast-daily (exit 1), com.learned. (2 installed job(s) in a family neither watched nor denylisted), homebrew.mxcl. (1 installed job(s) in a family neither watched nor denylisted)"
+FLEET_6839 = "[consulting] launchd fleet: 7 job(s) reporting a nonzero last exit: com.ask.client-a-report-sync-bluepeak (exit 1) report-sync-bluepeak.out: OK: newest exec 268024, 3 min old, no errors in last 20; com.kipi.lessons-daily (exit 1) (plist unreadable); com.kipi.linear-alert-triage (exit 1) linear-alert-triage.log: heartbeat: in 60, done 0, published; com.kipi.linear-route-decide (exit 9) linear-route-decide.out: heartbeat: in 1, done 0, published; com.kipi.sent-mail-audit (exit 2) launchd.err: sent-mail audit: pinned checkout /Users/founder/.local/state/kipi/checkouts/consulting-sent-audit has local edits; refusing to run them; com.kipi.ticket-watch (exit 1) err.log: FileNotFoundError: [Errno 2] No such file or directory: '/Users/founder/projects/kipi-system/q-system/.q-system/scripts/slack_founder.py'; io.askconsulting.ask-crm-morning-refresh (exit 1) ask-crm-morning-refresh.out: 4 of our launchd job(s) reporting a nonzero last exit"
+FLEET_6938 = "[consulting] launchd fleet: 11 job(s) reporting a nonzero last exit: com.ask.client-a-report-sync-bluepeak (exit 1) report-sync-bluepeak.out: OK: newest exec 268954, 3 min old, no errors in last 20; com.kipi.linear-alert-triage (exit 1) linear-alert-triage.log: heartbeat: in 60, done 0, published; com.kipi.linear-route-decide (exit 9) linear-route-decide.out: heartbeat: in 1, done 0, published; com.kipi.sent-mail-audit (exit 2) launchd.err: sent-mail audit: pinned checkout /Users/founder/.local/state/kipi/checkouts/consulting-sent-audit has local edits; refusing to run them; com.kipi.stall-sweep (exit 1) stall-sweep.out.log: EXCLUDED assafkip/client-a-gold: registry repo marked no-dispatch (.kipi-no-dispatch); com.kipi.ticket-watch (exit 1) err.log: FileNotFoundError: [Errno 2] No such file or directory: '/Users/founder/projects/kipi-system/q-system/.q-system/scripts/slack_founder.py'; io.askconsulting.ask-crm-morning-refresh (exit 1) ask-crm-morning-refresh.out: 7 of our launchd job(s) reporting a nonzero last exit; io.askconsulting.ask-problem-bank (exit 2) ask-problem-bank.out: alert-to-linear: repeat #2 on ASK-6762 (commented); io.askconsulting.ask-reddit-hourly (exit 2) ask-reddit-hourly.out: alert-to-linear: repeat #4 on ASK-6788 (counted); io.askconsulting.podcast-daily (exit 1) launchd.out.log: [06:00:58] FAIL: curation produced no valid candidates JSON; io.askconsulting.podcast-daily-catchup (exit 1) daily-podcast-catchup.launchd.out.log: [06:44:57] rendering video of the day (before email)"
+
+
+def test_watchdog_rollups_with_different_job_lists_share_one_fingerprint():
+    assert mod.fingerprint(WATCHDOG_6932) == mod.fingerprint(WATCHDOG_6946)
+
+
+def test_fleet_rollups_with_different_job_lists_share_one_fingerprint():
+    assert mod.fingerprint(FLEET_6839) == mod.fingerprint(FLEET_6938)
+
+
+def test_rollup_classes_stay_apart_from_each_other_and_from_siblings():
+    """The negative control. Collapsing the list must not collapse the class:
+    the watchdog's own 'no channel took them' line, the same rollup from another
+    instance, and the 'NOT filed to Linear' variant are each a different alert."""
+    distinct = [
+        WATCHDOG_6946,
+        FLEET_6938,
+        WATCHDOG_6946.replace("[kipi-system]", "[consulting]", 1),
+        WATCHDOG_6946 + " [NOT filed to Linear: 3]",
+        "launchd watchdog: 4 alert(s) were due and no channel took them -- "
+        "ping times NOT recorded, the next run re-alerts.",
+        AUTOCOMMIT[0],
+    ]
+    prints = {mod.fingerprint(m) for m in distinct}
+    assert len(prints) == len(distinct), "distinct alert classes collapsed"
+
+
+def test_a_changed_job_list_counts_on_the_open_ticket(isolated_state, monkeypatch):
+    """The board-level failure: a second ticket filed for the same alert class."""
+    fake = FakeLinear()
+    monkeypatch.setattr(mod, "_load_linear", lambda: fake)
+    for msg in (WATCHDOG_6932, WATCHDOG_6946, FLEET_6839, FLEET_6938):
+        code, _ = mod.file_alert(msg, now=1000.0)
+        assert code == mod.EXIT_OK
+    assert fake.created == 2, f"{fake.created} tickets for 2 alert classes"
 
 
 # --- the guard that matters most ---------------------------------------------
@@ -165,6 +213,10 @@ def isolated_state(tmp_path, monkeypatch):
     # this file writes one. It must be a tmp file: a queued fixture message on
     # the real queue is filed for real by the next good run (the ASK-635 shape).
     monkeypatch.setenv("KIPI_LINEAR_QUEUE", str(tmp_path / "linear-queue.jsonl"))
+    # These tests cover routing, the repeat path and the retry queue, not
+    # RULE-2026-12-21-NOUNBUILDABLE: their synthetic lines name no file, so the
+    # builder-target gate is held open. The real gate runs in test_no_unbuildable_tickets.py.
+    monkeypatch.setattr(mod, "no_builder_target", lambda *a, **k: "")
     return tmp_path
 
 
@@ -209,6 +261,17 @@ def test_recurrence_after_close_opens_a_fresh_ticket(isolated_state, monkeypatch
     fake.state_type = "completed"
     code, line = mod.file_alert(AUTOCOMMIT[1], now=2000.0)
     assert code == mod.EXIT_OK and fake.created == 2, "closed ticket was not re-raised"
+
+
+def test_recurrence_after_a_duplicate_close_opens_a_fresh_ticket(isolated_state, monkeypatch):
+    """"duplicate" is a closed state type on this team (ASK-7845). Read as open,
+    a refire was counted onto the closed duplicate and never filed."""
+    fake = FakeLinear()
+    monkeypatch.setattr(mod, "_load_linear", lambda: fake)
+    mod.file_alert(AUTOCOMMIT[0], now=1000.0)
+    fake.state_type = "duplicate"
+    code, line = mod.file_alert(AUTOCOMMIT[1], now=2000.0)
+    assert code == mod.EXIT_OK and fake.created == 2, line
 
 
 def test_missing_key_is_reported_not_swallowed(isolated_state, monkeypatch):
@@ -714,6 +777,7 @@ def _instance_checkout(tmp_path, name):
     _shutil.copy2(os.path.join(SCRIPTS, "alert-to-linear.py"),
                   scripts / "alert-to-linear.py")
     _shutil.copy2(os.path.join(SCRIPTS, "linear-sync.py"), scripts / "linear-sync.py")
+    _shutil.copy2(os.path.join(SCRIPTS, "linear_registry.py"), scripts / "linear_registry.py")
     return tmp_path / name, scripts / "alert-to-linear.py"
 
 
@@ -748,6 +812,10 @@ def no_registry_env(monkeypatch, tmp_path):
     empty_home.mkdir()
     monkeypatch.setenv("HOME", str(empty_home))
     monkeypatch.setenv("PATH", str(tmp_path / "nowhere"))
+    # These tests cover routing, the repeat path and the retry queue, not
+    # RULE-2026-12-21-NOUNBUILDABLE: their synthetic lines name no file, so the
+    # builder-target gate is held open. The real gate runs in test_no_unbuildable_tickets.py.
+    monkeypatch.setattr(mod, "no_builder_target", lambda *a, **k: "")
     return empty_home
 
 
@@ -810,6 +878,7 @@ def test_a_skeleton_checkout_still_reads_the_registry_beside_it(
     _shutil.copy2(os.path.join(SCRIPTS, "alert-to-linear.py"),
                   scripts / "alert-to-linear.py")
     _shutil.copy2(os.path.join(SCRIPTS, "linear-sync.py"), scripts / "linear-sync.py")
+    _shutil.copy2(os.path.join(SCRIPTS, "linear_registry.py"), scripts / "linear_registry.py")
     (root / "instance-registry.json").write_text(json.dumps({
         "skeleton": {"path": str(root), "linear_project": "in-place"}}),
         encoding="utf-8")
@@ -1277,3 +1346,207 @@ def test_with_no_queue_a_failed_create_says_so(monkeypatch, tmp_path):
     code, line = mod.file_alert(AUTOCOMMIT[0], now=1000.0)
     assert code == mod.EXIT_FAILED
     assert "NOT queued" in line and AUTOCOMMIT[0] in line
+
+
+DISK_A = ("[consulting] disk-janitor: internal disk still at 4.1 GB free after cleanup (floor 5 GB); "
+          "junk rules are exhausted; largest under ~: ~/projects 44.2 GB; ~/Library 17.0 GB")
+DISK_B = ("[consulting] disk-janitor: internal disk still at 3.7 GB free after cleanup (floor 5 GB); "
+          "junk rules are exhausted; largest under ~: ~/.local 12.9 GB; ~/projects 45.0 GB; TIMEOUT .cache")
+
+
+def test_disk_janitor_census_does_not_split_the_ticket():
+    """ASK-5453: the census tail varies daily; without this every firing opened a ticket."""
+    assert mod.fingerprint(DISK_A) == mod.fingerprint(DISK_B)
+    assert mod.fingerprint(DISK_A) != mod.fingerprint("[consulting] disk-janitor: 2 delete errors on run x")
+
+
+# --- the detector precision floor (ASK-7789) ---------------------------------
+#
+# Node shapes are the live response of PRECISION_QUERY, read 2026-12-20: a worked
+# ticket is state.type "completed" with a GitHub attachment whose metadata.status
+# is "merged" (ASK-7106 -> kipi-system PR #1232 on the board that day).
+
+_CLOSE_CLOCK = iter(range(10**6))
+
+
+def _node(title, state_type, merged=False, name=None, pr_status=None, closed_at=None):
+    """closed_at defaults to a fresh hour per call, so separately built tickets
+    never look like one bulk sweep. `[_node(...)] * n` repeats ONE close time."""
+    if closed_at is None:
+        closed_at = 1_790_000_000 + 3600 * next(_CLOSE_CLOCK)
+    when = datetime.datetime.fromtimestamp(closed_at, datetime.timezone.utc).isoformat()
+    status = "merged" if merged else pr_status
+    atts = ([{"url": "https://github.com/assafkip/kipi-system/pull/1232",
+              "metadata": {"status": status, "number": 1232}}] if status else [])
+    return {"identifier": "ASK-1", "title": title[:110],
+            "state": {"type": state_type, "name": name or state_type},
+            "completedAt": when if state_type == "completed" else None,
+            "canceledAt": when if state_type == "canceled" else None,
+            "attachments": {"nodes": atts}}
+
+
+# Detector A: the auto-commit shape, 12 closed, 1 fixed by a PR.
+# Detector B: the carve-out shape, 12 closed, 8 fixed.
+DETECTOR_A = ([_node(AUTOCOMMIT[0], "completed", merged=True)]
+              + [_node(AUTOCOMMIT[1], "canceled", name="Canceled")] * 6
+              + [_node(AUTOCOMMIT[2], "canceled", name="Duplicate")] * 3
+              + [_node(AUTOCOMMIT[3], "completed")]        # Done, no PR
+              # Done with a PR that was closed unmerged: not a fix.
+              + [_node(AUTOCOMMIT[3], "completed", pr_status="closed")])
+DETECTOR_B = ([_node(CARVEOUT[0], "completed", merged=True)] * 8
+              + [_node(CARVEOUT[1], "canceled")] * 4)
+
+
+def _write_floor(state_dir, nodes, computed_at):
+    report = mod.detector_precision(nodes) if hasattr(mod, "detector_precision") else {}
+    floored = mod.below_floor(report) if hasattr(mod, "below_floor") else [
+        mod.alert_detector(AUTOCOMMIT[0])]
+    (state_dir / "precision-floor.json").write_text(json.dumps({
+        "computed_at": computed_at, "detectors": report, "floored": floored}))
+
+
+def test_precision_floor_reproducer_a_digests_b_files(isolated_state, monkeypatch):
+    """The ticket's reproducer, end to end through file_alert: A (1 of 12) goes to
+    its digest, B (8 of 12) files its own ticket."""
+    _write_floor(isolated_state, DETECTOR_A + DETECTOR_B, computed_at=1000.0)
+    fake = FakeLinear()
+    monkeypatch.setattr(mod, "_load_linear", lambda: fake)
+
+    code, line = mod.file_alert(AUTOCOMMIT[0], now=2000.0)
+    assert code == mod.EXIT_OK and line.startswith("digested into"), line
+    assert "precision floor" in line
+    assert fake.create_input["title"].startswith("Low-precision detector digest: ")
+    assert mod.alert_detector(AUTOCOMMIT[0]) in fake.create_input["title"]
+    assert "Fix the detector" in fake.create_input["description"]
+
+    code, line = mod.file_alert(CARVEOUT[0], now=2001.0)
+    assert code == mod.EXIT_OK and line.startswith("filed ASK-"), line
+    assert fake.created == 2      # one digest for A, one ticket for B
+
+
+def test_precision_floor_spends_no_budget_slot(isolated_state, monkeypatch):
+    _write_floor(isolated_state, DETECTOR_A, computed_at=1000.0)
+    monkeypatch.setattr(mod, "_load_linear", lambda: FakeLinear())
+    mod.file_alert(AUTOCOMMIT[0], now=2000.0)
+    tally = mod._read_state(mod._budget_key(2000.0))
+    assert int(tally.get("global", 0)) == 0, tally
+
+
+def test_precision_report_counts_merged_prs_only():
+    report = mod.detector_precision(DETECTOR_A + DETECTOR_B)
+    a, b = report[mod.alert_detector(AUTOCOMMIT[0])], report[mod.alert_detector(CARVEOUT[0])]
+    assert (a["worked"], a["total"]) == (1, 12)
+    assert (b["worked"], b["total"]) == (8, 12)
+    assert mod.below_floor(report) == [mod.alert_detector(AUTOCOMMIT[0])]
+
+
+def test_open_tickets_and_digests_are_not_scored():
+    nodes = [_node(AUTOCOMMIT[0], "backlog"), _node(AUTOCOMMIT[0], "started"),
+             _node(mod.DIGEST_TITLE, "canceled"),
+             _node(mod.PRECISION_DIGEST_TITLE.format(detector="x"), "canceled")]
+    assert mod.detector_precision(nodes) == {}
+
+
+def test_a_small_sample_is_never_floored():
+    """The minimum sample is the guard against muting a detector on 3 tickets.
+    Kills the mutant that drops PRECISION_MIN_SAMPLE."""
+    few = DETECTOR_A[1:10]        # 9 closed, 0 worked
+    report = mod.detector_precision(few)
+    assert report[mod.alert_detector(AUTOCOMMIT[0])]["total"] == mod.PRECISION_MIN_SAMPLE - 1
+    assert mod.below_floor(report) == []
+
+
+def test_spillover_and_exempt_detectors_are_never_floored(isolated_state, monkeypatch):
+    red = "main is red on the full suite: 3 failed [2026-12-20 10:00:00 PST]"
+    nodes = [_node(red, "canceled")] * 12
+    report = mod.detector_precision(nodes)
+    assert mod.below_floor(report) == []
+    # Even a hand-written list naming it cannot stop an exempt alert filing.
+    (isolated_state / "precision-floor.json").write_text(json.dumps({
+        "computed_at": 1000.0, "detectors": report,
+        "floored": [mod.alert_detector(red)]}))
+    monkeypatch.setattr(mod, "_load_linear", lambda: FakeLinear())
+    code, line = mod.file_alert(red, now=2000.0)
+    assert line.startswith("filed ASK-"), line
+
+
+def test_a_stale_floor_list_fails_toward_filing(isolated_state, monkeypatch):
+    _write_floor(isolated_state, DETECTOR_A, computed_at=1000.0)
+    monkeypatch.setattr(mod, "_load_linear", lambda: FakeLinear())
+    later = 1000.0 + mod.PRECISION_STALE_HOURS * 3600 + 1
+    code, line = mod.file_alert(AUTOCOMMIT[0], now=later)
+    assert line.startswith("filed ASK-"), line
+
+
+class PagedLinear(FakeLinear):
+    """FakeLinear plus the precision query, served in two pages."""
+
+    def __init__(self, pages):
+        super().__init__()
+        self.pages = pages
+        self.reads = 0
+
+    def graphql(self, query, variables):
+        if "kipi-alert-promoted" in query:
+            i = self.reads
+            self.reads += 1
+            last = i == len(self.pages) - 1
+            return {"issues": {"nodes": self.pages[i], "pageInfo": {
+                "hasNextPage": not last, "endCursor": None if last else f"c{i}"}}}
+        return super().graphql(query, variables)
+
+
+def test_refresh_reads_every_page_and_recovers_a_detector(isolated_state):
+    """The floor list's one writer: pages are all read, a detector back over the
+    floor leaves the list on the next read, and a fresh list is not re-read."""
+    ln = PagedLinear([DETECTOR_A[:6], DETECTOR_A[6:]])
+    said = mod.refresh_precision_floor(ln, now=1000.0)
+    assert ln.reads == 2 and mod.alert_detector(AUTOCOMMIT[0]) in said
+    assert mod.precision_floored(mod.alert_detector(AUTOCOMMIT[0]), 1001.0) is not None
+    assert mod.refresh_precision_floor(ln, now=1000.0 + 3600) is None   # still fresh
+
+    fixed = [_node(AUTOCOMMIT[0], "completed", merged=True)] * 12
+    later = 1000.0 + mod.PRECISION_REFRESH_HOURS * 3600
+    mod.refresh_precision_floor(PagedLinear([fixed]), now=later)
+    assert mod.precision_floored(mod.alert_detector(AUTOCOMMIT[0]), later + 1) is None
+
+
+def test_a_fixture_state_dir_never_starts_a_live_read(isolated_state, monkeypatch):
+    started = []
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda *a, **k: started.append(a))
+    assert mod._spawn_precision_refresh(1000.0) is None
+    assert started == []
+
+
+def test_the_unknown_bucket_is_never_floored():
+    """alert_detector's fallback pools unparsable lines; it names no detector."""
+    nodes = [_node("12345 #6789", "canceled")] * 12
+    report = mod.detector_precision(nodes)
+    assert list(report) == ["unknown"] and report["unknown"]["klass"] == "budgeted"
+    assert mod.below_floor(report) == []
+
+
+def test_a_bulk_sweep_is_unread_not_noise():
+    """ASK-7789 r2: 10 tickets canceled inside one sweep say nothing about the
+    detector. They leave the denominator, so 12 closed is 2 scored, no verdict."""
+    t = 1_790_000_000
+    sweep = [_node(AUTOCOMMIT[1], "canceled", closed_at=t + 20 * i) for i in range(10)]
+    rest = [_node(AUTOCOMMIT[0], "completed", merged=True), _node(AUTOCOMMIT[2], "canceled")]
+    row = mod.detector_precision(sweep + rest)[mod.alert_detector(AUTOCOMMIT[0])]
+    assert (row["worked"], row["total"], row["unread"]) == (1, 2, 10)
+    assert mod.below_floor(mod.detector_precision(sweep + rest)) == []
+
+
+def test_nine_closes_together_are_not_a_sweep():
+    t = 1_790_000_000
+    nine = [_node(AUTOCOMMIT[1], "canceled", closed_at=t + i) for i in range(9)]
+    assert mod.swept(nine) == set()
+    assert len(mod.swept(nine + [_node(AUTOCOMMIT[1], "canceled", closed_at=t + 9)])) == 10
+
+
+def test_a_digest_close_never_completes_a_sweep():
+    t = 1_790_000_000
+    nine = [_node(AUTOCOMMIT[1], "canceled", closed_at=t + i) for i in range(9)]
+    digest = _node(mod.DIGEST_TITLE, "canceled", closed_at=t + 9)
+    row = mod.detector_precision(nine + [digest])[mod.alert_detector(AUTOCOMMIT[1])]
+    assert (row["total"], row["unread"]) == (9, 0)
