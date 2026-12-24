@@ -50,6 +50,12 @@ def test_voice_uses_the_same_gate():
     ("- Spend approved: up to $5 for OpenAI images, excluding ElevenLabs narration", "ElevenLabs"),
     ("- Spend approved: up to $5 for OpenAI images (ElevenLabs denied)", "ElevenLabs"),
     ("- Spend approved: up to $5 for OpenAI images (denied)", "OpenAI"),
+    ("- Spend approved: up to $5 for OpenAI images, denied", "OpenAI"),
+    ("- Spend approved: up to $5 for OpenAI images; not approved", "OpenAI"),
+    ("- Spend approved: up to $5 for OpenAI images but denied", "OpenAI"),
+    ("- Spend approved: up to $5 for ElevenLabs narration, not approved", "ElevenLabs"),
+    ("- Spend approved: up to $5 for ElevenLabs narration; denied", "ElevenLabs"),
+    ("- Spend approved: up to $5 for ElevenLabs narration but not approved", "ElevenLabs"),
 ])
 def test_pending_and_denied_suffixes_are_not_approval(text, service):
     assert not spend_gate.approved(text, service)
@@ -72,6 +78,8 @@ def test_pending_line_under_heading_blocks_the_whole_approval():
     "- Spend approved: not yet, OpenAI estimate is $5\n",
     "- Spend approved: up to $5 for OpenAI images (pending founder approval)\n",
     "- Spend approved: up to $5 for Kling clips, not OpenAI narration\n",
+    "- Spend approved: up to $5 for OpenAI images, denied\n",
+    "- Spend approved: up to $5 for OpenAI images, not approved\n",
 ])
 def test_gen_image_refuses_without_approval(tmp_path, monkeypatch, capsys, brief):
     (tmp_path / "BRIEF.md").write_text(brief)

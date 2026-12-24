@@ -6,7 +6,8 @@ It needs an amount and the service name. Any other wording, including "not yet",
 
 Pending language anywhere in the approval block makes it no approval. A service named only in a
 clause that also denies it ("not ElevenLabs narration", "ElevenLabs denied") is not approved.
-A denial for one service does not cancel a clear approval for another service.
+A denial for one service does not cancel a clear approval for another service. A trailing bare
+denial ("OpenAI images, denied", "ElevenLabs narration, not approved") cancels the approval.
 """
 import re
 
@@ -23,6 +24,11 @@ _DENIAL = re.compile(
     r"(?<!\w)(?:not|no|never|none|except|excluded|excluding|without|denied|declined|rejected|skip|omit)(?!\w)",
     re.I,
 )
+_BARE_DENIAL_FILLER = re.compile(
+    r"(?<!\w)(?:approved|approval|spend|spending|budget|costs?|it|this|that|is|are|was|were|be|been|"
+    r"being|for|to|of|on|in|at|by|with|from|as|and|or|but|the|a|an|up|further|all|still|only|just|now)(?!\w)",
+    re.I,
+)
 _CLAUSE = re.compile(
     r"[,;]|\bbut\b|\band(?=\s+(?:not|no|never|none|except|excluded|excluding|without|"
     r"denied|declined|rejected|skip|omit)\b)",
@@ -30,15 +36,29 @@ _CLAUSE = re.compile(
 )
 
 
+def _is_bare_denial(clause):
+    if not _DENIAL.search(clause):
+        return False
+    rest = _BARE_DENIAL_FILLER.sub(" ", _DENIAL.sub(" ", clause))
+    return not re.search(r"[^\W\d_]", rest)
+
+
 def _says_yes(text, service):
     m = _APPROVED_FORM.match(text.strip())
     if not m:
         return False
     service_re = re.compile(rf"(?<!\w){re.escape(service)}(?!\w)", re.I)
-    for clause in _CLAUSE.split(m.group(1)):
-        if service_re.search(clause) and not _DENIAL.search(clause):
-            return True
-    return False
+    clauses = _CLAUSE.split(m.group(1))
+    if any(_is_bare_denial(clause) for clause in clauses):
+        return False
+    found = False
+    for clause in clauses:
+        if not service_re.search(clause):
+            continue
+        if _DENIAL.search(clause):
+            return False
+        found = True
+    return found
 
 
 def approved(brief_text, service):
