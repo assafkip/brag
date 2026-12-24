@@ -56,6 +56,12 @@ def test_voice_uses_the_same_gate():
     ("- Spend approved: up to $5 for ElevenLabs narration, not approved", "ElevenLabs"),
     ("- Spend approved: up to $5 for ElevenLabs narration; denied", "ElevenLabs"),
     ("- Spend approved: up to $5 for ElevenLabs narration but not approved", "ElevenLabs"),
+    ("- Spend approved: up to $5 for OpenAI images, explicitly denied", "OpenAI"),
+    ("- Spend approved: up to $5 for OpenAI images (explicitly denied)", "OpenAI"),
+    ("- Spend approved: up to $5 for OpenAI images, denied by the founder", "OpenAI"),
+    ("- Spend approved: up to $5 for ElevenLabs narration, clearly not approved", "ElevenLabs"),
+    ("- Spend approved: up to $5 for ElevenLabs narration, not actually approved", "ElevenLabs"),
+    ("- Spend approved: up to $5 for ElevenLabs narration, definitely denied", "ElevenLabs"),
 ])
 def test_pending_and_denied_suffixes_are_not_approval(text, service):
     assert not spend_gate.approved(text, service)
@@ -72,6 +78,44 @@ def test_denial_of_one_service_leaves_the_other_clear():
 def test_pending_line_under_heading_blocks_the_whole_approval():
     text = "## Spend approved\n\nup to $5 for OpenAI images\npending founder approval\n"
     assert not spend_gate.approved(text, "OpenAI")
+
+
+@pytest.mark.parametrize("denial", [
+    "denied",
+    "explicitly denied",
+    "not approved",
+    "not actually approved",
+    "clearly denied",
+])
+@pytest.mark.parametrize("service,approved_line", [
+    ("OpenAI", "up to $5 for OpenAI images"),
+    ("ElevenLabs", "up to $5 for ElevenLabs narration"),
+])
+def test_denial_line_under_heading_blocks_the_whole_approval(denial, service, approved_line):
+    text = f"## Spend approved\n\n{approved_line}\n{denial}\n"
+    assert not spend_gate.approved(text, service)
+
+
+def test_service_denial_line_under_heading_leaves_other_service_clear():
+    text = (
+        "## Spend approved\n\n"
+        "up to $5 for OpenAI images\n"
+        "up to $5 for ElevenLabs narration\n"
+        "ElevenLabs denied\n"
+    )
+    assert spend_gate.approved(text, "OpenAI")
+    assert not spend_gate.approved(text, "ElevenLabs")
+
+
+def test_bare_denial_line_under_heading_blocks_every_service():
+    text = (
+        "## Spend approved\n\n"
+        "up to $5 for OpenAI images\n"
+        "up to $5 for ElevenLabs narration\n"
+        "denied\n"
+    )
+    assert not spend_gate.approved(text, "OpenAI")
+    assert not spend_gate.approved(text, "ElevenLabs")
 
 
 @pytest.mark.parametrize("brief", [
