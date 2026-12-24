@@ -279,7 +279,7 @@ def test_voice_approval_forms():
 def test_voice_live_path_writes_outputs_with_a_fake_post(tmp_path, monkeypatch):
     import base64
     (tmp_path / "narration.txt").write_text("Hello there\n\nSecond line\n")
-    (tmp_path / "BRIEF.md").write_text("Spend approved: $1 ElevenLabs\n")
+    (tmp_path / "BRIEF.md").write_text("Spend approved: up to $1 for ElevenLabs\n")
     monkeypatch.setenv("ELEVENLABS_API_KEY", "sk-live-sentinel-999")
     text = "Hello there\n\nSecond line"
     n = len(text)

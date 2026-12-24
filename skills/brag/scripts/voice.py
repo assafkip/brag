@@ -31,6 +31,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+import spend_gate
+
 ENDPOINT = "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/with-timestamps?output_format=mp3_44100_128"
 MAX_CHARS = 5000
 KEY_VAR = "ELEVENLABS_API_KEY"
@@ -41,24 +43,8 @@ def read_blocks(text):
 
 
 def approved(brief_text):
-    """True if BRIEF.md has an approved line that mentions ElevenLabs, either as 'Spend approved: ...' on one line
-    or as lines under a 'Spend approved' heading. 'none' is not an approval."""
-    lines = brief_text.splitlines()
-    for i, line in enumerate(lines):
-        m = re.match(r"^\W*spend approved\W*:?\s*(.*)$", line.strip(), re.I)
-        if not m:
-            continue
-        block = [m.group(1)]
-        if line.lstrip().startswith("#"):
-            for nxt in lines[i + 1:]:
-                if nxt.startswith("#"):
-                    break
-                block.append(nxt)
-        for text in block:
-            t = text.strip()
-            if t and not re.match(r"^none\b", t, re.I) and "elevenlabs" in t.lower():
-                return True
-    return False
+    """True if BRIEF.md has a clear approved line for ElevenLabs."""
+    return spend_gate.approved(brief_text, "ElevenLabs")
 
 
 def build_request(blocks, voice_id, model, stability, similarity, style, boost):

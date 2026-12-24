@@ -28,7 +28,7 @@ Read this before changing a script, a checker, a guard, or anything that spends,
 Each line names what the guard does, then what it does not do.
 
 - **Spending on narration:** `skills/brag/scripts/voice.py` refuses without an approval line in the project's brief and a key in the environment. It does not compare the cost with the approved amount, and it cannot tell who wrote the line.
-- **Spending on images and clips:** `skills/brag/references/spend-gate.md` is a written rule. No script enforces it.
+- **Spending on images and clips:** a written rule covers them today (`skills/brag/references/spend-gate.md`). `skills/brag/scripts/gen_image.py` refuses an image run without an approved OpenAI line; no script enforces the rule for clips. It does not compare the cost with the approved amount.
 - **Private words in a video:** `skills/brag/scripts/copylint.py` fails on words listed in the project's `rulings.json`. It knows only the words someone put there. It reads the script, the storyboard, the narration and the page's own text. It does not read text that a page draws with code, or anything inside an image or a clip.
 - **Claims with no source:** `skills/brag/scripts/verify.py` fails an on-screen line that has no source tag. It does not check that the source says so.
 - **An idea shown as a product:** the same script fails a concept video with no "Concept preview" label in the script or the page. It does not look at the frames, so a hidden label passes.
