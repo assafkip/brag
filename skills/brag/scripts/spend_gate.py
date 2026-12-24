@@ -6,7 +6,8 @@ It needs an amount and the service name. Any other wording, including "not yet",
 
 Pending language anywhere in the approval block makes it no approval. A denial anywhere in the
 block, including a separate line under a heading, vetoes the approval unless it names a different
-service ("not ElevenLabs narration" leaves a clear OpenAI approval standing). Qualified denials
+known service ("not ElevenLabs narration" leaves a clear OpenAI approval standing). A denial naming
+a person or any other word ("Denied by Assaf", "Permission denied") is block-wide. Qualified denials
 such as "explicitly denied" or "not actually approved" count as denials too.
 """
 import re
@@ -29,15 +30,6 @@ _CLAUSE = re.compile(
     r"denied|declined|rejected|skip|omit)\b)",
     re.I,
 )
-_WORD = re.compile(r"[^\W\d_][\w'-]*")
-_FILLER_WORDS = frozenset(
-    "approved approval spend spending budget cost costs it this that is are was were be been "
-    "being for to of on in at by with from as and or but the a an up further all still only "
-    "just now founder client team ceo cto owner manager user customer company".split()
-)
-_DENIAL_WORDS = frozenset(
-    "not no never none except excluded excluding without denied declined rejected skip omit".split()
-)
 _KNOWN_SERVICES = tuple(
     name.lower()
     for name in (
@@ -53,13 +45,6 @@ def _names_other_service(clause, service_re):
     for name in _KNOWN_SERVICES:
         if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", lowered):
             return True
-    for word in _WORD.findall(rest):
-        if not word[0].isupper():
-            continue
-        low = word.lower()
-        if low in _FILLER_WORDS or low in _DENIAL_WORDS or low.endswith("ly"):
-            continue
-        return True
     return False
 
 
