@@ -1,0 +1,6 @@
+{
+  "command": "bash -c 'python3 -m pytest -q scripts/test_validate_workflow.py'",
+  "output": ".                                                                        [100%]\n1 passed in 0.00s\n",
+  "exit_code": 0,
+  "ran_at": "2027-01-01T01:12:18+00:00"
+}
