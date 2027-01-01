@@ -1,0 +1,69 @@
+{
+  "answers": [
+    {
+      "affected_path": ".github/workflows/road.yml",
+      "disposition": "accepted",
+      "finding": "5971ddd9390707c9bde1d17398a72fe6ad9f575c34e1755f1bbc69f2515940dd",
+      "id": "finding-1",
+      "places": {
+        "answers": [
+          {
+            "answer": "fixed: the variable is set to 1 on the repository, and the order and the pull request name it",
+            "path": ".github/workflows/road.yml:44",
+            "sha": "",
+            "text": ""
+          },
+          {
+            "answer": "not the same: the comment that explains the switch",
+            "path": ".github/workflows/road.yml:40",
+            "sha": "a9ab83223dc45b94b0234d2e0e6d669be6ddcb65",
+            "text": "# Without a tests workflow nothing ends to ask the judge. KIPI_ROAD_ALONE opts in; a skipped job costs nothing."
+          },
+          {
+            "answer": "fixed: the condition stays, the variable it asks for is set to 1 since 2026-12-31",
+            "path": ".github/workflows/road.yml:44",
+            "sha": "a9ab83223dc45b94b0234d2e0e6d669be6ddcb65",
+            "text": "|| (github.event_name == 'pull_request_target' && vars.KIPI_ROAD_ALONE == '1'))"
+          }
+        ],
+        "search": "KIPI_ROAD_ALONE"
+      },
+      "resolved_at": "2027-01-01T00:45:27Z",
+      "review": "08d3c1da20056f773c708d8c17326d4d1c4565de",
+      "severity": "minor"
+    },
+    {
+      "affected_path": ".github/workflows/road.yml",
+      "disposition": "accepted",
+      "finding": "22b0a511981944d7099c494074c1caf1644c1be8edb4dd1ae3c97b5697a7fc8d",
+      "id": "finding-2",
+      "places": {
+        "answers": [
+          {
+            "answer": "fixed: the variable is set to 1 on the repository, and the order and the pull request name it",
+            "path": ".github/workflows/road.yml:41",
+            "sha": "",
+            "text": ""
+          },
+          {
+            "answer": "not the same: the comment that explains the switch",
+            "path": ".github/workflows/road.yml:40",
+            "sha": "a9ab83223dc45b94b0234d2e0e6d669be6ddcb65",
+            "text": "# Without a tests workflow nothing ends to ask the judge. KIPI_ROAD_ALONE opts in; a skipped job costs nothing."
+          },
+          {
+            "answer": "fixed: the condition stays, the variable it asks for is set to 1 since 2026-12-31",
+            "path": ".github/workflows/road.yml:44",
+            "sha": "a9ab83223dc45b94b0234d2e0e6d669be6ddcb65",
+            "text": "|| (github.event_name == 'pull_request_target' && vars.KIPI_ROAD_ALONE == '1'))"
+          }
+        ],
+        "search": "KIPI_ROAD_ALONE"
+      },
+      "resolved_at": "2027-01-01T00:45:27Z",
+      "review": "08d3c1da20056f773c708d8c17326d4d1c4565de",
+      "severity": "major"
+    }
+  ],
+  "order": "ASK-3829-brag-lock"
+}

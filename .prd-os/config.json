@@ -1,0 +1,15 @@
+{
+  "config_schema_version": 1,
+  "prds_dir": ".prd-os/prds",
+  "issues_dir": ".prd-os/issues",
+  "findings_dir": ".prd-os/findings",
+  "state_dir": ".claude/state",
+  "receipts_path": ".prd-os/receipts.jsonl",
+  "skeptic_proposals_dir": ".prd-os/skeptic-proposals",
+  "codebase_map_path": ".prd-os/codebase-map.json",
+  "codex": {
+    "base_ref": "origin/main",
+    "review_mode": "background"
+  },
+  "control_plane_files": []
+}
