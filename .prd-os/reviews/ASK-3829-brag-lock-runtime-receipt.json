@@ -1,0 +1,6 @@
+{
+  "command": "bash -c 'python3 -m json.tool .prd-os/config.json'",
+  "output": "{\n    \"config_schema_version\": 1,\n    \"prds_dir\": \".prd-os/prds\",\n    \"issues_dir\": \".prd-os/issues\",\n    \"findings_dir\": \".prd-os/findings\",\n    \"state_dir\": \".claude/state\",\n    \"receipts_path\": \".prd-os/receipts.jsonl\",\n    \"skeptic_proposals_dir\": \".prd-os/skeptic-proposals\",\n    \"codebase_map_path\": \".prd-os/codebase-map.json\",\n    \"codex\": {\n        \"base_ref\": \"origin/main\",\n        \"review_mode\": \"background\"\n    },\n    \"control_plane_files\": []\n}\n",
+  "exit_code": 0,
+  "ran_at": "2027-01-01T00:50:36+00:00"
+}
